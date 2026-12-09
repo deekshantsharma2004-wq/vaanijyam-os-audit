@@ -1,0 +1,783 @@
+{
+  "fetchedDate": "2026-12-08",
+  "source": "https://www.vaanijyam.in/api/categories",
+  "note": "Live API returns 8 named collections/subcategories. Four additional category IDs appear on products (bathrobes and kids products) but their names are not returned by the live categories endpoints; they are listed under unresolvedCategories with name null. Parent category IDs are as published; parent names are not returned. New Arrivals and Trending Now are homepage product rails, not categories.",
+  "categories": [
+    {
+      "id": "68d7778460d476eb759d055a",
+      "slug": "co-ord-craze",
+      "name": "Co-ord Craze",
+      "description": "Coord Craze",
+      "priority": 1,
+      "featured": false,
+      "parentCategoryId": "68d686e1f9a28afa7a67a9cf",
+      "image": "assets/brand/category-co-ord-craze.webp",
+      "imageUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68d7778460d476eb759d055a.webp",
+      "productCount": 34,
+      "productIds": [
+        "6ad3b5a38ce69711fc8ac5e3",
+        "6ad3b4aa6ca81a6d792abcb1",
+        "6ad3b3ee8ce69711fc8ac5e2",
+        "6a0560e9d77718ae4e83e761",
+        "6a056093d77718ae4e83e760",
+        "6a05603dd77718ae4e83e75f",
+        "6a055feabe66db86ab2d18f6",
+        "6a055f56be66db86ab2d18f5",
+        "6a055e91be66db86ab2d18f4",
+        "6a055e4ad77718ae4e83e75e",
+        "6a055e00d77718ae4e83e75d",
+        "6a055db5d77718ae4e83e75c",
+        "6a055cfebe66db86ab2d18f3",
+        "6a055c9ed77718ae4e83e75b",
+        "6a055c38be66db86ab2d18f2",
+        "6a055bb9d77718ae4e83e75a",
+        "6a055b59d77718ae4e83e759",
+        "6a055b08be66db86ab2d18f1",
+        "6a055a84d77718ae4e83e758",
+        "6a055a10be66db86ab2d18f0",
+        "6a055983be66db86ab2d18ef",
+        "6a055928be66db86ab2d18ee",
+        "6a0552449d02b21082ec04ef",
+        "6a0551d56a23aac12155579e",
+        "6a041b633493624ee8f3a8ab",
+        "6a041a321ddaf9e9838657fe",
+        "6a0419843493624ee8f3a8aa",
+        "6a0418c73493624ee8f3a8a9",
+        "6a0414038d0651f5eef718fa",
+        "6a040dc28d0651f5eef718f9",
+        "6a03fa99fa3f84a7063635c9",
+        "6a03f96d06c509602188f55a",
+        "6a014ceb4cbf1afea0d60730",
+        "69fc37714d1ac427dd9357c8"
+      ]
+    },
+    {
+      "id": "68e35a4455b559f1df77241e",
+      "slug": "two-piece-charm",
+      "name": "Two Piece Charm",
+      "description": "",
+      "priority": 3,
+      "featured": false,
+      "parentCategoryId": "68d686e1f9a28afa7a67a9cf",
+      "image": "assets/brand/category-two-piece-charm.webp",
+      "imageUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68e35a4455b559f1df77241e.webp",
+      "productCount": 11,
+      "productIds": [
+        "6a048780537bdb53016a5eb8",
+        "6a0486d5537bdb53016a5eb7",
+        "6a048561537bdb53016a5eb6",
+        "6a0483b3242d77b34b0c8a0e",
+        "6a04812f8cb772131eeeedbf",
+        "6a0480929c3d8ff0a97597a9",
+        "6a047efb5aa0808b40b44211",
+        "6a047c169c3d8ff0a97597a8",
+        "6a047b819c3d8ff0a97597a7",
+        "6a047b039c3d8ff0a97597a6",
+        "6a047a7f5aa0808b40b44210"
+      ]
+    },
+    {
+      "id": "68e74efec76552caf5a0710a",
+      "slug": "dupatta-suits",
+      "name": "Dupatta Suits",
+      "description": "Dupatta Suits\nA complete three-piece ethnic set featuring a long kurti, comfortable pants, and a full-size dupatta. Designed for effortless elegance and everyday comfort, this coordinated dupatta suit set gives you a complete traditional look in one outfit.",
+      "priority": 4,
+      "featured": false,
+      "parentCategoryId": "68d686e1f9a28afa7a67a9cf",
+      "image": "assets/brand/category-dupatta-suits.webp",
+      "imageUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68e74efec76552caf5a0710a.webp",
+      "productCount": 44,
+      "productIds": [
+        "6ad30bb85c161e7d75eaf9c5",
+        "6ad271ec0ae50261aa77020c",
+        "6ad270bd0ae50261aa77020b",
+        "6ad26f5642006f80c80d94c0",
+        "6ad26dbfdd8e428fdcb07024",
+        "6ad26c9446ff363b754feae0",
+        "6ad26b1146ff363b754feadf",
+        "6ad25e612065b1f0ac6eeff9",
+        "6ad25bee2065b1f0ac6eeff8",
+        "6ad111cca7f1655eaf1ec60e",
+        "6ad10fad9f1951fa37dba10d",
+        "6ad10d86e52447e2492b452a",
+        "6a74d62a7564b0496668ff72",
+        "6a74cfcc587ced3ce456cf9b",
+        "6a6c4862bad12c90b8edf7e3",
+        "6a6afce61403f8da5bcb2f5b",
+        "6a6ae8e469d81b281f99a94d",
+        "6a6ae268839bc1d5136aee3c",
+        "6a6aa3ed0b1676a522ce9b55",
+        "6a6a9e6b2cafb2c5e526b952",
+        "6a6a99086abefd6768b49596",
+        "6a05708114148e3dfb256e1a",
+        "6a05702414148e3dfb256e19",
+        "6a056fb114148e3dfb256e18",
+        "6a056f648fbafc182d1312a8",
+        "6a056eca8fbafc182d1312a7",
+        "6a056e7e8fbafc182d1312a6",
+        "6a056e3114148e3dfb256e17",
+        "6a056dde8fbafc182d1312a5",
+        "6a056d8514148e3dfb256e16",
+        "6a056d1b8fbafc182d1312a4",
+        "6a056ccc14148e3dfb256e15",
+        "6a056c878fbafc182d1312a3",
+        "6a056c368fbafc182d1312a2",
+        "6a056be28fbafc182d1312a1",
+        "6a056b8d14148e3dfb256e14",
+        "6a056b118fbafc182d1312a0",
+        "6a0569f88fbafc182d13129f",
+        "6a05694d14148e3dfb256e13",
+        "6a0568fd8fbafc182d13129e",
+        "6a0568ad8fbafc182d13129d",
+        "6a0564b4d77718ae4e83e763",
+        "6a0562e3be66db86ab2d18f7",
+        "6a05619cd77718ae4e83e762"
+      ]
+    },
+    {
+      "id": "68e74f49c76552caf5a0710b",
+      "slug": "dresses",
+      "name": "Dresses",
+      "description": "",
+      "priority": 5,
+      "featured": false,
+      "parentCategoryId": "68d686e1f9a28afa7a67a9cf",
+      "image": "assets/brand/category-dresses.webp",
+      "imageUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68e74f49c76552caf5a0710b.png",
+      "productCount": 16,
+      "productIds": [
+        "6a0499e5a9eaba854e23433a",
+        "6a049913a9eaba854e234339",
+        "6a0498af00ad7e7cf599585a",
+        "6a04985900ad7e7cf5995859",
+        "6a04978ca9eaba854e234338",
+        "6a0496e7a9eaba854e234337",
+        "6a049699a186be050c941dec",
+        "6a04964ba186be050c941deb",
+        "6a0495eebaec0c3e828fff80",
+        "6a049597537bdb53016a5ebc",
+        "6a049536537bdb53016a5ebb",
+        "6a049377537bdb53016a5eba",
+        "6a04931d537bdb53016a5eb9",
+        "6a049297baec0c3e828fff7f",
+        "6a049239baec0c3e828fff7e",
+        "6a0491b7baec0c3e828fff7d"
+      ]
+    },
+    {
+      "id": "68e74f9b1847c63b57cc8559",
+      "slug": "rangeelo-lehariya",
+      "name": "Rangeelo Lehariya",
+      "description": "",
+      "priority": 6,
+      "featured": false,
+      "parentCategoryId": "68d686e1f9a28afa7a67a9cf",
+      "image": "assets/brand/category-rangeelo-lehariya.webp",
+      "imageUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68e74f9b1847c63b57cc8559.webp",
+      "productCount": 16,
+      "productIds": [
+        "6a74d62a7564b0496668ff72",
+        "6a74cfcc587ced3ce456cf9b",
+        "6a6c4862bad12c90b8edf7e3",
+        "6a6b2c78bc39e0e0bec4ee0f",
+        "6a6b01448271adacb9cf8d26",
+        "6a6afce61403f8da5bcb2f5b",
+        "6a6af1622c126c023f3427b9",
+        "6a6aefef65e1689ba28d4043",
+        "6a6ae8e469d81b281f99a94d",
+        "6a6ae268839bc1d5136aee3c",
+        "6a6adea7863113594227de01",
+        "6a6aa3ed0b1676a522ce9b55",
+        "6a6aa2270b1676a522ce9b54",
+        "6a6a9e6b2cafb2c5e526b952",
+        "6a6a9c74e2299d5610ebb5d8",
+        "6a6a99086abefd6768b49596"
+      ]
+    },
+    {
+      "id": "68eca26393bb8252b9bbdf02",
+      "slug": "bedsheets",
+      "name": "Bedsheets",
+      "description": "",
+      "priority": 14,
+      "featured": false,
+      "parentCategoryId": "68ec87b427cc36dfd19dabbb",
+      "image": "assets/brand/category-bedsheets.webp",
+      "imageUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68eca26393bb8252b9bbdf02.webp",
+      "productCount": 21,
+      "productIds": [
+        "6ad99a52b9b0667089094ba9",
+        "6ad999fe806a4f5756735a2f",
+        "6ad9979cb9b0667089094ba8",
+        "6ad991d0a100e8e80dacb1c3",
+        "6ad9911ea100e8e80dacb1c2",
+        "6ad990b048191791d82eabf6",
+        "6ad98d35de7359f016971a12",
+        "6ad98c7ec24128d18269f4f0",
+        "6ad98c24a100e8e80dacb1c1",
+        "6ad98b95c24128d18269f4ef",
+        "6ad84d9b035264c6370d74a2",
+        "6ad84d1d4c227fd0dc784904",
+        "6ad84c91f225b615c0a7274f",
+        "6ad84c19035264c6370d74a1",
+        "6ad84b93f225b615c0a7274e",
+        "6ad844de7002c876c27e395d",
+        "6ad844207002c876c27e395c",
+        "6ad84365035264c6370d74a0",
+        "6ad8430c7002c876c27e395b",
+        "6ad64d19d3babdf9bb18d7db",
+        "6ad621a259620d89e0a7677c"
+      ]
+    },
+    {
+      "id": "6a05ed4d30dfa379f245d2a0",
+      "slug": "plus-size",
+      "name": "Plus Size",
+      "description": "",
+      "priority": 15,
+      "featured": false,
+      "parentCategoryId": "68d686e1f9a28afa7a67a9cf",
+      "image": "assets/brand/category-plus-size.webp",
+      "imageUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/6a05ed4d30dfa379f245d2a0.webp",
+      "productCount": 19,
+      "productIds": [
+        "6a6adea7863113594227de01",
+        "6a056eca8fbafc182d1312a7",
+        "6a056e3114148e3dfb256e17",
+        "6a056d8514148e3dfb256e16",
+        "6a05619cd77718ae4e83e762",
+        "6a056093d77718ae4e83e760",
+        "6a055b08be66db86ab2d18f1",
+        "6a055a10be66db86ab2d18f0",
+        "6a055928be66db86ab2d18ee",
+        "6a0552449d02b21082ec04ef",
+        "6a0498af00ad7e7cf599585a",
+        "6a049377537bdb53016a5eba",
+        "6a0491b7baec0c3e828fff7d",
+        "6a0480929c3d8ff0a97597a9",
+        "6a047efb5aa0808b40b44211",
+        "6a047b039c3d8ff0a97597a6",
+        "6a047a7f5aa0808b40b44210",
+        "6a041a321ddaf9e9838657fe",
+        "6a040dc28d0651f5eef718f9"
+      ]
+    },
+    {
+      "id": "6abdfbe335d2f9bc9e6a094d",
+      "slug": "tyohaar-festive-wear",
+      "name": "Tyohaar-Festive wear",
+      "description": "Tyohaar – Festive Wear Collection for Women\n\nCelebrate every special occasion in style with Tyohaar, Vaanijyam’s festive wear collection for women. Inspired by the colours, traditions and timeless beauty of Indian celebrations, this collection brings together elegant ethnic wear, festive suits, kurta pant sets, Anarkali suits, co-ord sets and traditional Indian outfits designed for the modern woman.",
+      "priority": 16,
+      "featured": true,
+      "parentCategoryId": "68d686e1f9a28afa7a67a9cf",
+      "image": "assets/brand/category-tyohaar-festive-wear.webp",
+      "imageUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/6abdfbe335d2f9bc9e6a094d.webp",
+      "productCount": 15,
+      "productIds": [
+        "6ad3b5a38ce69711fc8ac5e3",
+        "6ad3b4aa6ca81a6d792abcb1",
+        "6ad3b3ee8ce69711fc8ac5e2",
+        "6ad30bb85c161e7d75eaf9c5",
+        "6ad271ec0ae50261aa77020c",
+        "6ad270bd0ae50261aa77020b",
+        "6ad26f5642006f80c80d94c0",
+        "6ad26dbfdd8e428fdcb07024",
+        "6ad26c9446ff363b754feae0",
+        "6ad26b1146ff363b754feadf",
+        "6ad25e612065b1f0ac6eeff9",
+        "6ad25bee2065b1f0ac6eeff8",
+        "6ad111cca7f1655eaf1ec60e",
+        "6ad10fad9f1951fa37dba10d",
+        "6ad10d86e52447e2492b452a"
+      ]
+    }
+  ],
+  "homepageRails": {
+    "newArrivals": {
+      "source": "https://www.vaanijyam.in/api/homepage/new-arrivals",
+      "productIds": [
+        "6ad3b4aa6ca81a6d792abcb1",
+        "6ad30bb85c161e7d75eaf9c5",
+        "6ad3b3ee8ce69711fc8ac5e2",
+        "6ad270bd0ae50261aa77020b",
+        "6ad26dbfdd8e428fdcb07024",
+        "6ad26c9446ff363b754feae0",
+        "6ad26b1146ff363b754feadf",
+        "6ad25bee2065b1f0ac6eeff8",
+        "6ad25e612065b1f0ac6eeff9",
+        "6ad111cca7f1655eaf1ec60e",
+        "6ad10fad9f1951fa37dba10d",
+        "6ad10d86e52447e2492b452a",
+        "6ad3b5a38ce69711fc8ac5e3"
+      ],
+      "count": 13
+    },
+    "trendingNow": {
+      "source": "https://www.vaanijyam.in/api/homepage/trending-now",
+      "productIds": [
+        "69fc37714d1ac427dd9357c8",
+        "6a014ceb4cbf1afea0d60730",
+        "6a03f96d06c509602188f55a",
+        "6a03fa99fa3f84a7063635c9",
+        "6a040dc28d0651f5eef718f9",
+        "6a0414038d0651f5eef718fa",
+        "6a0419843493624ee8f3a8aa",
+        "6a0480929c3d8ff0a97597a9",
+        "6a0483b3242d77b34b0c8a0e",
+        "6a048780537bdb53016a5eb8",
+        "6a049913a9eaba854e234339",
+        "6a04985900ad7e7cf5995859",
+        "6a04964ba186be050c941deb",
+        "6a0495eebaec0c3e828fff80",
+        "6a049536537bdb53016a5ebb",
+        "6a049239baec0c3e828fff7e"
+      ],
+      "count": 16
+    },
+    "shopByCollection": {
+      "source": "https://www.vaanijyam.in/api/homepage/shop-by-collection",
+      "categoryIds": [
+        "68d7778460d476eb759d055a",
+        "68e35a4455b559f1df77241e",
+        "68e74efec76552caf5a0710a",
+        "68e74f49c76552caf5a0710b",
+        "68e74f9b1847c63b57cc8559",
+        "6a05ed4d30dfa379f245d2a0",
+        "68eca26393bb8252b9bbdf02",
+        "6abdfbe335d2f9bc9e6a094d"
+      ]
+    }
+  },
+  "brandImages": [
+    {
+      "name": "category-Co-ord Craze",
+      "file": "assets/brand/category-co-ord-craze.webp",
+      "alt": "Co-ord Craze",
+      "categoryId": "68d7778460d476eb759d055a",
+      "category": "Co-ord Craze",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68d7778460d476eb759d055a.webp",
+      "source": "GET /api/categories",
+      "status": "proxy"
+    },
+    {
+      "name": "category-Two Piece Charm",
+      "file": "assets/brand/category-two-piece-charm.webp",
+      "alt": "Two Piece Charm",
+      "categoryId": "68e35a4455b559f1df77241e",
+      "category": "Two Piece Charm",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68e35a4455b559f1df77241e.webp",
+      "source": "GET /api/categories",
+      "status": "proxy"
+    },
+    {
+      "name": "category-Dupatta Suits",
+      "file": "assets/brand/category-dupatta-suits.webp",
+      "alt": "Dupatta Suits",
+      "categoryId": "68e74efec76552caf5a0710a",
+      "category": "Dupatta Suits",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68e74efec76552caf5a0710a.webp",
+      "source": "GET /api/categories",
+      "status": "proxy"
+    },
+    {
+      "name": "category-Dresses",
+      "file": "assets/brand/category-dresses.webp",
+      "alt": "Dresses",
+      "categoryId": "68e74f49c76552caf5a0710b",
+      "category": "Dresses",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68e74f49c76552caf5a0710b.png",
+      "source": "GET /api/categories",
+      "status": "proxy"
+    },
+    {
+      "name": "category-Rangeelo Lehariya",
+      "file": "assets/brand/category-rangeelo-lehariya.webp",
+      "alt": "Rangeelo Lehariya",
+      "categoryId": "68e74f9b1847c63b57cc8559",
+      "category": "Rangeelo Lehariya",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68e74f9b1847c63b57cc8559.webp",
+      "source": "GET /api/categories",
+      "status": "proxy"
+    },
+    {
+      "name": "category-Bedsheets",
+      "file": "assets/brand/category-bedsheets.webp",
+      "alt": "Bedsheets",
+      "categoryId": "68eca26393bb8252b9bbdf02",
+      "category": "Bedsheets",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/68eca26393bb8252b9bbdf02.webp",
+      "source": "GET /api/categories",
+      "status": "proxy"
+    },
+    {
+      "name": "category-Plus Size",
+      "file": "assets/brand/category-plus-size.webp",
+      "alt": "Plus Size",
+      "categoryId": "6a05ed4d30dfa379f245d2a0",
+      "category": "Plus Size",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/6a05ed4d30dfa379f245d2a0.webp",
+      "source": "GET /api/categories",
+      "status": "proxy"
+    },
+    {
+      "name": "category-Tyohaar-Festive wear",
+      "file": "assets/brand/category-tyohaar-festive-wear.webp",
+      "alt": "Tyohaar-Festive wear",
+      "categoryId": "6abdfbe335d2f9bc9e6a094d",
+      "category": "Tyohaar-Festive wear",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/categories/6abdfbe335d2f9bc9e6a094d.webp",
+      "source": "GET /api/categories",
+      "status": "proxy"
+    },
+    {
+      "name": "top-collage-col1",
+      "file": "assets/brand/top-collage-col1.webp",
+      "alt": "Tyohaar",
+      "categoryId": "6abdfbe335d2f9bc9e6a094d",
+      "category": "Tyohaar-Festive wear",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/tyohar_-festive-wear-collection-1792650087905-u0wyvu.webp",
+      "source": "GET /api/homepage/top-collage",
+      "status": "proxy"
+    },
+    {
+      "name": "top-collage-col2_top",
+      "file": "assets/brand/top-collage-col2-top.webp",
+      "alt": "bedsheets",
+      "categoryId": "68eca26393bb8252b9bbdf02",
+      "category": "Bedsheets",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/sunlit-botanical-bedsheet-retreat-1792650094512-c05pmx.webp",
+      "source": "GET /api/homepage/top-collage",
+      "status": "proxy"
+    },
+    {
+      "name": "top-collage-col2_bottom",
+      "file": "assets/brand/top-collage-col2-bottom.webp",
+      "alt": "3 piece suits",
+      "categoryId": "6abdfbe335d2f9bc9e6a094d",
+      "category": "Tyohaar-Festive wear",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/file_00000000b23c820b81db93950bf8f6e1-1790839761605-22yhfl.png",
+      "source": "GET /api/homepage/top-collage",
+      "status": "proxy"
+    },
+    {
+      "name": "hero-carousel-1-Bandhej",
+      "file": "assets/brand/hero-carousel-1-bandhej.webp",
+      "alt": "Bandhej",
+      "categoryId": "6abdfbe335d2f9bc9e6a094d",
+      "category": "Tyohaar-Festive wear",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/festive-bandhej-fashion-portrait-1792654230946-k9s4vb.webp",
+      "source": "GET /api/homepage/top-collage carousel_images",
+      "status": "proxy"
+    },
+    {
+      "name": "hero-carousel-2-Leheriya",
+      "file": "assets/brand/hero-carousel-2-leheriya.webp",
+      "alt": "Leheriya",
+      "categoryId": "68e74f9b1847c63b57cc8559",
+      "category": "Rangeelo Lehariya",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/lehriya-blue-elegance-in-bloom-1792654236315-hwkglb.png",
+      "source": "GET /api/homepage/top-collage carousel_images",
+      "status": "proxy"
+    },
+    {
+      "name": "hero-carousel-3-co-ord set",
+      "file": "assets/brand/hero-carousel-3-co-ord-set.webp",
+      "alt": "co-ord set",
+      "categoryId": "68d7778460d476eb759d055a",
+      "category": "Co-ord Craze",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/elegant-pink-and-green-co-ord-set-1792654241045-crlg59.webp",
+      "source": "GET /api/homepage/top-collage carousel_images",
+      "status": "proxy"
+    },
+    {
+      "name": "hero-carousel-4-Dupatta suits",
+      "file": "assets/brand/hero-carousel-4-dupatta-suits.webp",
+      "alt": "Dupatta suits",
+      "categoryId": "68e74efec76552caf5a0710a",
+      "category": "Dupatta Suits",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/33a1a122-18e0-4724-a4b5-46e393fc88ce-1792650723924-h4w913.png",
+      "source": "GET /api/homepage/top-collage carousel_images",
+      "status": "proxy"
+    },
+    {
+      "name": "bottom-collage-col1",
+      "file": "assets/brand/bottom-collage-col1.webp",
+      "alt": "coord set",
+      "categoryId": "68d7778460d476eb759d055a",
+      "category": "Co-ord Craze",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/file_000000006ca081f59992a03ec36865c3-1790844940637-5bkai9.png",
+      "source": "GET /api/homepage/bottom-collage",
+      "status": "proxy"
+    },
+    {
+      "name": "bottom-collage-col2_top",
+      "file": "assets/brand/bottom-collage-col2-top.webp",
+      "alt": "dresses",
+      "categoryId": "68e74f49c76552caf5a0710b",
+      "category": "Dresses",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/file_00000000a5fc820bbb69ca97c2ff58b0-1790844591098-swlbm0.png",
+      "source": "GET /api/homepage/bottom-collage",
+      "status": "proxy"
+    },
+    {
+      "name": "bottom-collage-col2_bottom",
+      "file": "assets/brand/bottom-collage-col2-bottom.webp",
+      "alt": "Three piece suit",
+      "categoryId": "68e74efec76552caf5a0710a",
+      "category": "Dupatta Suits",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/file_000000008ed881fdbaae79b8236adaa5-1790844598127-tq4tp2.png",
+      "source": "GET /api/homepage/bottom-collage",
+      "status": "proxy"
+    },
+    {
+      "name": "bottom-collage-col3_top",
+      "file": "assets/brand/bottom-collage-col3-top.webp",
+      "alt": "2 piece set",
+      "categoryId": "68e35a4455b559f1df77241e",
+      "category": "Two Piece Charm",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/file_000000004ab881fa8ae593395f08bf78-1790844603804-ktnopd.png",
+      "source": "GET /api/homepage/bottom-collage",
+      "status": "proxy"
+    },
+    {
+      "name": "bottom-collage-col3_bottom",
+      "file": "assets/brand/bottom-collage-col3-bottom.webp",
+      "alt": "",
+      "categoryId": "6a05ed4d30dfa379f245d2a0",
+      "category": "Plus Size",
+      "sourceUrl": "https://vercel-s3-project1.s3.ap-south-1.amazonaws.com/public/vaanijyam/cms/homepage/file_000000003ba881fbaccb5982d1ab02c2-1790844713528-u2i4u9.png",
+      "source": "GET /api/homepage/bottom-collage",
+      "status": "proxy"
+    }
+  ],
+  "sizes": [
+    {
+      "id": "68d77b676840b32f7a500a6d",
+      "name": "M (38)",
+      "description": "Medium"
+    },
+    {
+      "id": "68d77b6e6840b32f7a500a6e",
+      "name": "L (40)",
+      "description": "Large"
+    },
+    {
+      "id": "68d77b7c6840b32f7a500a6f",
+      "name": "XL (42)",
+      "description": "Extra Large"
+    },
+    {
+      "id": "68d77b836840b32f7a500a70",
+      "name": "S (36)",
+      "description": "Small"
+    },
+    {
+      "id": "68e793f136ff2b7a7be387fe",
+      "name": "2XL (44)",
+      "description": "Double Extra Large"
+    },
+    {
+      "id": "68e7941736ff2b7a7be387ff",
+      "name": "3XL (46)",
+      "description": "Triple Extra Large"
+    },
+    {
+      "id": "68e7943836ff2b7a7be38800",
+      "name": "4XL (48)",
+      "description": "Four Times Extra Large"
+    },
+    {
+      "id": "68e7944a36ff2b7a7be38801",
+      "name": "5XL (50)",
+      "description": "Five Times Extra Large"
+    },
+    {
+      "id": "68e7946236ff2b7a7be38802",
+      "name": "6XL (52)",
+      "description": "Six Times Extra Large"
+    },
+    {
+      "id": "6a03f38606c509602188f559",
+      "name": "7XL (54)",
+      "description": "SEVEN TIMES Extra Large"
+    },
+    {
+      "id": "6a04786a5aa0808b40b4420f",
+      "name": "1-2 year",
+      "description": "Kids"
+    },
+    {
+      "id": "6a09a7df44cb322b30d8deb8",
+      "name": "2-3 years",
+      "description": "Kids"
+    },
+    {
+      "id": "6a09a80c44cb322b30d8deb9",
+      "name": "3-4 years",
+      "description": "Kids"
+    },
+    {
+      "id": "6a09a83d44cb322b30d8deba",
+      "name": "4-5 years",
+      "description": "Kids"
+    },
+    {
+      "id": "6a09a86344cb322b30d8debb",
+      "name": "5-6 years",
+      "description": "Kids"
+    },
+    {
+      "id": "6a09a87644cb322b30d8debc",
+      "name": "6-7 years",
+      "description": "Kids"
+    },
+    {
+      "id": "6a09a8b144cb322b30d8debd",
+      "name": "7-8 years",
+      "description": "Kids"
+    },
+    {
+      "id": "6a09a8c644cb322b30d8debe",
+      "name": "8-9 years",
+      "description": "Kids"
+    },
+    {
+      "id": "6a09a90f44cb322b30d8debf",
+      "name": "9-10 years",
+      "description": "Kids"
+    },
+    {
+      "id": "6a09a92844cb322b30d8dec0",
+      "name": "10-11 years",
+      "description": "Kids"
+    },
+    {
+      "id": "6a09a94544cb322b30d8dec1",
+      "name": "11-12 years",
+      "description": "Kids"
+    },
+    {
+      "id": "6ad644ad435631200c1c7f7e",
+      "name": "108*108",
+      "description": "King Size"
+    }
+  ],
+  "unresolvedCategories": [
+    {
+      "id": "68ec8ca2dbcec2ce57c564be",
+      "name": null,
+      "productCount": 8,
+      "productIds": [
+        "6a0ddcc73c4f93ed77e56ea2",
+        "6a0ddbc57aaec2d2b944d1e0",
+        "6a0ddaf33c4f93ed77e56ea1",
+        "6a0dd98f7aaec2d2b944d1df",
+        "6a0dd88c08ca64c2f8e346d9",
+        "6a0dd5c108ca64c2f8e346d8",
+        "6a0dd4ed7050aa5bb972bf08",
+        "6a0dd2c808ca64c2f8e346d7"
+      ],
+      "productNames": [
+        "Nazakat Bathrobe",
+        "Noor Bathrobe",
+        "Shahi Bathrobe",
+        "Sukoon Bathrobe",
+        "Shayari Bathrobe",
+        "Gulzaar bathrobe",
+        "Blue Bathrobe",
+        "Yellow Cyprus Bathrobe"
+      ],
+      "note": "Category ID is published on live products but its name is not returned by GET /api/categories or GET /api/homepage/shop-by-collection (checked 2026-12-08). Name not invented."
+    },
+    {
+      "id": "6a0c77e3d1e5f18486dfeae3",
+      "name": null,
+      "productCount": 7,
+      "productIds": [
+        "6a0d814fe4d94453180d447b",
+        "6a0d80c2209f8768e8c32d21",
+        "6a0d7fe5209f8768e8c32d20",
+        "6a0d7ef5209f8768e8c32d1f",
+        "6a0d7d5f9697015e670bb653",
+        "6a0d73a24f776881184540bc",
+        "6a0c7a00d1e5f18486dfeae4"
+      ],
+      "productNames": [
+        "Safari Tales",
+        "Dino trail",
+        "Dino Pop",
+        "Dino Splash",
+        "Sunny safari",
+        "Candy Owl",
+        "Woodland Owl"
+      ],
+      "note": "Category ID is published on live products but its name is not returned by GET /api/categories or GET /api/homepage/shop-by-collection (checked 2026-12-08). Name not invented."
+    },
+    {
+      "id": "68ec8becc760e92118427fa1",
+      "name": null,
+      "productCount": 12,
+      "productIds": [
+        "6a0d814fe4d94453180d447b",
+        "6a0d80c2209f8768e8c32d21",
+        "6a0d7fe5209f8768e8c32d20",
+        "6a0d7ef5209f8768e8c32d1f",
+        "6a0d7d5f9697015e670bb653",
+        "6a0d73a24f776881184540bc",
+        "6a09bc5734cc526ac0662853",
+        "6a09baadf26a19a9e4d36289",
+        "6a09b930a383b7ac62b66f85",
+        "6a09adfd44cb322b30d8dec3",
+        "6a09abe4ddcefd1d25bf2fb0",
+        "6a09a9b144cb322b30d8dec2"
+      ],
+      "productNames": [
+        "Safari Tales",
+        "Dino trail",
+        "Dino Pop",
+        "Dino Splash",
+        "Sunny safari",
+        "Candy Owl",
+        "Little Explorer",
+        "Little Elle",
+        "Little Cars",
+        "Little Giraffe",
+        "Little Salior",
+        "Little Roar"
+      ],
+      "note": "Category ID is published on live products but its name is not returned by GET /api/categories or GET /api/homepage/shop-by-collection (checked 2026-12-08). Name not invented."
+    },
+    {
+      "id": "68ec8bc6631f0e53d59e7f82",
+      "name": null,
+      "productCount": 11,
+      "productIds": [
+        "6a0d814fe4d94453180d447b",
+        "6a0d80c2209f8768e8c32d21",
+        "6a0d7fe5209f8768e8c32d20",
+        "6a0d7ef5209f8768e8c32d1f",
+        "6a0d7d5f9697015e670bb653",
+        "6a09bc5734cc526ac0662853",
+        "6a09baadf26a19a9e4d36289",
+        "6a09b930a383b7ac62b66f85",
+        "6a09adfd44cb322b30d8dec3",
+        "6a09abe4ddcefd1d25bf2fb0",
+        "6a09a9b144cb322b30d8dec2"
+      ],
+      "productNames": [
+        "Safari Tales",
+        "Dino trail",
+        "Dino Pop",
+        "Dino Splash",
+        "Sunny safari",
+        "Little Explorer",
+        "Little Elle",
+        "Little Cars",
+        "Little Giraffe",
+        "Little Salior",
+        "Little Roar"
+      ],
+      "note": "Category ID is published on live products but its name is not returned by GET /api/categories or GET /api/homepage/shop-by-collection (checked 2026-12-08). Name not invented."
+    }
+  ]
+}

@@ -1,0 +1,103 @@
+/* Vaanijyam copy — category + shop pages. Fix Round A: same card system as
+   home, square corners, curated filters, sticky offset below the header. */
+*{box-sizing:border-box}
+.breadcrumb{padding:10px 0 0;font-size:13px;color:var(--muted);letter-spacing:.08em;text-transform:uppercase}
+.breadcrumb a{color:var(--muted)}
+h1{font-family:var(--serif);color:var(--maroon);font-size:clamp(30px,4.4vw,44px);
+  letter-spacing:.14em;text-transform:uppercase;font-weight:600;margin:6px 0 4px}
+.result-count{color:var(--muted);margin:0 0 6px}
+.catalogue-note{color:var(--muted);margin:0 0 16px;max-width:72ch;line-height:1.6}
+.subcat-strip{display:flex;gap:20px;width:100%;max-width:100%;min-width:0;overflow-x:auto;overflow-y:hidden;padding:8px 2px 20px;-webkit-overflow-scrolling:touch}
+.subcat{display:flex;flex-direction:column;align-items:center;gap:8px;text-decoration:none;color:var(--ink);
+  font-size:14px;text-align:center;flex:0 0 auto;max-width:104px;min-height:44px}
+.subcat-circle{width:88px;height:88px;border-radius:50%;overflow:hidden;border:2px solid var(--brass);
+  background:#efe7d8;display:flex;align-items:center;justify-content:center}
+.subcat-circle img{width:100%;height:100%;object-fit:cover;object-position:top}
+.subcat-initial{font-family:var(--serif);font-size:32px;color:var(--maroon)}
+.listing-layout{display:grid;grid-template-columns:220px minmax(0,1fr);gap:32px;align-items:start;padding-bottom:48px}
+/* sticky header (64) + nav row (~48) + breathing room */
+.filters{background:var(--card);border:1px solid var(--line);border-radius:2px;padding:18px;
+  position:sticky;top:128px;max-height:calc(100svh - 144px);overflow-y:auto}
+.filters h2{font-size:13px;letter-spacing:.16em;text-transform:uppercase;color:var(--maroon);margin:18px 0 8px}
+.filters h2:first-child{margin-top:0}
+.filter-opt{display:flex;align-items:center;gap:10px;padding:6px 0;min-height:44px;cursor:pointer}
+.filter-opt input{width:20px;height:20px;accent-color:var(--maroon);flex:none}
+.filter-note{font-size:13px;color:var(--muted);margin:2px 0 8px}
+.filters select,.filters input[type="search"]{width:100%;min-height:48px;padding:10px;
+  border:1px solid var(--line-strong);border-radius:2px;font-size:16px;background:#fff;color:var(--ink)}
+.link-btn{background:none;border:none;color:var(--maroon);text-decoration:underline;cursor:pointer;
+  font-size:15px;padding:8px 0;min-height:44px}
+.product-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px 18px}
+.card{display:flex;flex-direction:column;background:var(--white);min-width:0}
+.card-photo{position:relative;overflow:hidden;background:var(--ph);aspect-ratio:3/4;display:block}
+.card-photo a{display:block;height:100%}
+.card-photo img{width:100%;height:100%;object-fit:cover;object-position:top center;display:block}
+.card-noimg{position:absolute;inset:0}
+.quick-buy{border:none;cursor:pointer;width:100%}
+.card-body{padding:12px 2px 0;text-align:center;display:flex;flex-direction:column;gap:2px;flex:1}
+.card-body h3{margin:0}
+.card-name{font-family:var(--serif);font-size:18px;font-weight:600}
+.card-name a{text-decoration:none;color:var(--ink);display:inline-flex;align-items:center;
+  justify-content:center;min-height:44px;min-width:44px;padding:2px 4px}
+.card-price{margin:0;font-weight:600;color:var(--maroon);font-size:16.5px}
+.card-sizes{margin:0;color:var(--muted);font-size:13px;letter-spacing:.04em;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card-oos{margin:0;color:#9b1c1c;font-size:13px;letter-spacing:.1em;text-transform:uppercase}
+.empty-note{color:var(--muted)}
+.toast{position:fixed;left:50%;bottom:88px;transform:translate(-50%,16px);background:var(--ink);
+  color:#fff;padding:12px 20px;border-radius:2px;opacity:0;pointer-events:none;
+  transition:opacity .2s,transform .2s;z-index:95;max-width:92vw;text-align:center}
+.toast.show{opacity:1;transform:translate(-50%,0)}
+.qb-overlay{position:fixed;inset:0;background:rgba(43,33,24,.55);display:flex;align-items:center;
+  justify-content:center;z-index:96;padding:16px}
+.qb-box{background:var(--card);border-radius:2px;padding:24px;max-width:440px;width:100%;
+  max-height:calc(100svh - 32px);overflow-y:auto}
+.qb-box h2{font-family:var(--serif);color:var(--maroon);margin:0 0 4px}
+.qb-sizes{display:flex;flex-wrap:wrap;gap:8px;margin:16px 0}
+.size-pill{min-height:48px;min-width:56px;padding:10px 14px;border:1px solid var(--maroon);
+  border-radius:999px;background:#fff;color:var(--maroon);font-size:15px;cursor:pointer}
+.size-pill:disabled{opacity:.45;cursor:not-allowed}
+.qb-cancel{min-height:44px;background:none;border:none;color:var(--muted);
+  text-decoration:underline;cursor:pointer;font-size:15px;padding:8px 4px}
+@media (max-width:900px){.product-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:22px 12px}}
+.filters-toggle{display:none;-webkit-tap-highlight-color:transparent}
+.filters-toggle:focus-visible{outline:2px solid var(--brass);outline-offset:2px}
+@media (max-width:760px){
+  .listing-layout{grid-template-columns:1fr;gap:16px}
+  .filters-toggle{display:flex;align-items:center;justify-content:center;width:100%;min-height:50px;
+    margin:0 0 16px;padding:12px 16px;border:1px solid var(--maroon);border-radius:2px;background:#fff;
+    color:var(--maroon);font-size:13px;font-weight:600;letter-spacing:.16em;text-transform:uppercase;cursor:pointer}
+  .filters{display:none;position:static;max-height:none}
+  .filters.open{display:block}
+  .subcat-circle{width:72px;height:72px}
+  /* WhatsApp float: smaller on listing pages + grid bottom padding so the
+     last row's size text can scroll clear of the float. */
+  .wa-float{width:44px;height:44px;right:10px;bottom:calc(10px + env(safe-area-inset-bottom))}
+  .listing-layout{padding-bottom:96px}
+  .card-sizes{padding:0 18px}
+  .card-name{font-size:16.5px}
+}
+@media (min-width:1500px){.product-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+
+/* ---------- Child C: phone/a11y/perf polish (2026-12-09) ---------- */
+/* size range wraps instead of ellipsis-truncating (kids ages at 360/393) */
+.card-sizes{white-space:normal;overflow:visible;text-overflow:clip;line-height:1.45;text-wrap:balance}
+.breadcrumb{line-height:1.7;overflow-wrap:anywhere}
+.filter-opt input{width:22px;height:22px}
+.qb-box{box-shadow:0 18px 48px rgba(43,10,15,.28)}
+@media(max-width:760px){
+  /* WhatsApp float covered right-column card size text on phone listing
+     (checker LOW-2, still visible after shrink); header/footer keep contact
+     routes, PDP/checkout already hide it. Laptop float unchanged. */
+  .wa-float{display:none}
+  .card-sizes{padding:0}
+  .listing-layout{padding-bottom:48px}
+}
+
+.phone-toolbar{display:none}
+@media (max-width:760px){
+  .phone-toolbar{display:flex;gap:8px;margin:10px 0;position:sticky;top:0;z-index:5;background:var(--bg,#fff);padding:8px 0}
+  .phone-toolbar input[type=search]{flex:1;min-width:0;min-height:44px;padding:10px 12px}
+  .phone-toolbar select{min-height:44px;max-width:44%}
+  .subcat-strip{mask-image:linear-gradient(to right,#000 88%,transparent);-webkit-mask-image:linear-gradient(to right,#000 88%,transparent)}
+}
