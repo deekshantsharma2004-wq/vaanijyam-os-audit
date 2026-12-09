@@ -1333,6 +1333,371 @@ check("viewer PUT read-only 403", r.status === 403);
     "status=" + sr2.status + " remainingMs=" + hbRemainingMs);
 }
 
+
+// --- Lane C P0 closure: alert-receiver failure, Turnstile fail paths, scale caps ---
+{
+  const auth = { Authorization: "Bearer " + token };
+  // Turnstile: mock verify FAIL (bad token) and siteverify throw both fail
+  // closed 422 with no order; not_connected honesty already checked above.
+  const ordBody = phone => ({ customer: { name: "Lane C", phone, city: "Jaipur",
+    address: "Test address", pin: "302018" },
+    items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" });
+  const ordersForC = phone => sqlite.prepare(
+    "SELECT COUNT(*) n FROM orders WHERE data LIKE ?").get("%" + phone + "%").n;
+  const ordersBeforeC = ordersForC("9000000031") + ordersForC("9000000032");
+  let cr = await call("POST", "/api/orders",
+    { ...ordBody("9000000031"), turnstileToken: "bad-token" },
+    { "Idempotency-Key": "lanec-ts-bad" }, { TURNSTILE_SECRET_KEY: "test-secret" });
+  check("laneC turnstile bad token 422, no order (mock verify fail)",
+    cr.status === 422 && ordersForC("9000000031") + ordersForC("9000000032") === ordersBeforeC, cr.status);
+  const fetchBeforeTs = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("siteverify")) throw new Error("siteverify down");
+    return fetchBeforeTs(url, opts);
+  };
+  try {
+    cr = await call("POST", "/api/orders",
+      { ...ordBody("9000000032"), turnstileToken: "good-token" },
+      { "Idempotency-Key": "lanec-ts-down" }, { TURNSTILE_SECRET_KEY: "test-secret" });
+  } finally { globalThis.fetch = fetchBeforeTs; }
+  check("laneC turnstile siteverify unreachable fails closed 422, no order",
+    cr.status === 422 && ordersForC("9000000031") + ordersForC("9000000032") === ordersBeforeC, cr.status);
+  cr = await call("GET", "/api/config");
+  check("laneC turnstile not_connected honest when neither key set",
+    cr.body.turnstile.status === "not_connected" && cr.body.turnstile.siteKey === null);
+
+  // Alert receiver synthetic FAILURE: 500 then throw. scheduled() must not
+  // crash on notify failure, throttle must NOT be stamped (retry allowed),
+  // structured alert_notify_failed logged without PII; success then stamps.
+  sqlite.prepare("DELETE FROM meta WHERE key='lastAlertNotify'").run();
+  const insFailC = sqlite.prepare("INSERT INTO login_attempts(email,ip,at,success) VALUES(?,?,?,0)");
+  for (let i = 0; i < 12; i++) insFailC.run("lanec@test.in", "10.0.0.10", Date.now() - i * 1000);
+  let hookMode = "500"; const hookHits = [];
+  const fetchBeforeHook = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("alerts.example.test")) {
+      hookHits.push(JSON.parse(opts.body));
+      if (hookMode === "throw") throw new Error("receiver down");
+      if (hookMode === "500") return { ok: false, status: 500, json: async () => ({}) };
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    return fetchBeforeHook(url, opts);
+  };
+  const errLines = []; const realErrC = console.error;
+  console.error = (...a) => errLines.push(a.join(" "));
+  let schedThrew = false;
+  try {
+    await worker.scheduled({}, { DB, ALERT_WEBHOOK_URL: "https://alerts.example.test/hook" }, null);
+    hookMode = "throw";
+    await worker.scheduled({}, { DB, ALERT_WEBHOOK_URL: "https://alerts.example.test/hook" }, null);
+  } catch { schedThrew = true; }
+  finally { console.error = realErrC; }
+  const throttleAfterFail = sqlite.prepare(
+    "SELECT value FROM meta WHERE key='lastAlertNotify'").get();
+  check("laneC alert receiver 500+throw: scheduled survives, retry not throttled",
+    !schedThrew && hookHits.length === 2 && !throttleAfterFail,
+    "hits=" + hookHits.length + " threw=" + schedThrew);
+  check("laneC alert_notify_failed structured log, no PII",
+    errLines.some(l => { try { return JSON.parse(l).event === "alert_notify_failed"; } catch { return false; } }) &&
+    !/@test\.in|9000000/.test(errLines.join(" ")), errLines.join(" ").slice(0, 160));
+  hookMode = "ok";
+  try {
+    await worker.scheduled({}, { DB, ALERT_WEBHOOK_URL: "https://alerts.example.test/hook" }, null);
+    await worker.scheduled({}, { DB, ALERT_WEBHOOK_URL: "https://alerts.example.test/hook" }, null);
+  } finally { globalThis.fetch = fetchBeforeHook; }
+  check("laneC alert receiver recovery sends once then throttles",
+    hookHits.length === 3 &&
+    !!sqlite.prepare("SELECT value FROM meta WHERE key='lastAlertNotify'").get() &&
+    hookHits[2].alerts.some(a => a.code === "suspicious_login"),
+    "hits=" + hookHits.length);
+
+  // Scale Phase-0: automationRuns sync cap + mutation-preserving PUT merge,
+  // history pagination for automationRuns/backupLog/messages.
+  let autoRow = sqlite.prepare("SELECT id FROM automations LIMIT 1").get();
+  if (!autoRow) { // earlier reset-demo lane may have cleared seed automations
+    sqlite.prepare("INSERT INTO automations(id,demo,key_name,status,data,updated_at) VALUES('AUTO-LANEC',0,'lanec','on',?,?)")
+      .run(JSON.stringify({ id: "AUTO-LANEC", key: "lanec", name: "Lane C", channel: "internal",
+        consentRequired: "none", status: "on", provider: "Admin OS (internal)", lastRunDate: null }),
+        new Date().toISOString());
+    autoRow = { id: "AUTO-LANEC" };
+  }
+  const autoId = autoRow.id;
+  const insRun = sqlite.prepare(
+    "INSERT INTO automation_runs(id,demo,automation_id,date,data,updated_at) VALUES(?,0,?,'2026-12-09',?,?)");
+  sqlite.exec("BEGIN");
+  for (let i = 0; i < 2100; i++) {
+    const id = "RUN-BULK-" + i;
+    insRun.run(id, autoId, JSON.stringify({ id, automationId: autoId, date: "2026-12-09",
+      triggerRef: "bulk", audienceCount: 1, eligibleCount: 0, excludedNoConsent: 0,
+      action: "alert", status: "queued", result: "bulk" }), new Date().toISOString());
+  }
+  sqlite.exec("COMMIT");
+  const runTotal = sqlite.prepare("SELECT COUNT(*) n FROM automation_runs").get().n;
+  cr = await call("GET", "/api/admin/state", null, auth);
+  check("laneC GET caps automationRuns 2000 with truncation flag",
+    cr.body.state.automationRuns.length === 2000 &&
+    cr.body.sync.truncated.automationRuns.returned === 2000 &&
+    cr.body.sync.truncated.automationRuns.total === runTotal,
+    JSON.stringify(cr.body.sync.truncated.automationRuns));
+  const cappedC = cr.body.state, cappedVerC = cr.body.version;
+  cappedC.automationRuns[cappedC.automationRuns.length - 1].status = "cancelled";
+  cappedC.seq = { ...(cappedC.seq || {}), run: 99999 }; // bulk ids injected directly
+  cr = await call("PUT", "/api/admin/state", { state: cappedC, version: cappedVerC }, auth);
+  const runAfter = sqlite.prepare("SELECT COUNT(*) n FROM automation_runs").get().n;
+  const lastRun = JSON.parse(sqlite.prepare(
+    "SELECT data FROM automation_runs WHERE id='RUN-BULK-2099'").get().data);
+  check("laneC capped PUT preserves full automationRuns + slice mutation",
+    cr.status === 200 && runAfter === runTotal && lastRun.status === "cancelled",
+    cr.status + " " + (cr.body.error || "") + " runs " + runAfter + "/" + runTotal);
+  cr = await call("GET", "/api/admin/history?collection=automationRuns&limit=2&offset=0", null, auth);
+  check("laneC history automationRuns paginated",
+    cr.status === 200 && cr.body.records.length === 2 && cr.body.total === runTotal && cr.body.hasMore === true);
+  cr = await call("GET", "/api/admin/history?collection=backupLog&limit=2", null, auth);
+  check("laneC history backupLog paginated", cr.status === 200 && Array.isArray(cr.body.records));
+  // Seed derived messages directly (reset-demo lane may have cleared chats).
+  const insMsg = sqlite.prepare(
+    "INSERT OR IGNORE INTO messages(id,demo,conversation_id,sender,data,updated_at) VALUES(?,0,'CHAT-LANEC',?,?,?)");
+  for (let i = 0; i < 3; i++)
+    insMsg.run("CHAT-LANEC::" + i, i % 2 ? "staff" : "customer",
+      JSON.stringify({ id: "CHAT-LANEC::" + i, conversationId: "CHAT-LANEC",
+        from: i % 2 ? "staff" : "customer", text: "laneC message " + i }),
+      new Date().toISOString());
+  const msgTotal = sqlite.prepare("SELECT COUNT(*) n FROM messages").get().n;
+  cr = await call("GET", "/api/admin/history?collection=messages&limit=2", null, auth);
+  check("laneC history messages paginated (owner unmasked)",
+    cr.status === 200 && cr.body.total === msgTotal && cr.body.records.length === Math.min(2, msgTotal),
+    "total=" + msgTotal);
+  const convRow = sqlite.prepare(
+    "SELECT conversation_id c, COUNT(*) n FROM messages GROUP BY conversation_id ORDER BY n DESC LIMIT 1").get();
+  if (convRow) {
+    cr = await call("GET", "/api/admin/history?collection=messages&limit=500&conversationId=" +
+      encodeURIComponent(convRow.c), null, auth);
+    check("laneC history messages conversationId filter exact",
+      cr.status === 200 && cr.body.total === convRow.n &&
+      cr.body.records.every(m => m.conversationId === convRow.c));
+  }
+  // Manager history: message text masked.
+  await call("POST", "/api/auth/users",
+    { name: "Lane C Manager", email: "lanecmgr@test.in", password: "lanec-mgr-pass-123", role: "manager" }, auth);
+  const mgrLogin = await call("POST", "/api/auth/login",
+    { email: "lanecmgr@test.in", password: "lanec-mgr-pass-123" });
+  cr = await call("GET", "/api/admin/history?collection=messages&limit=5", null,
+    { Authorization: "Bearer " + mgrLogin.body.token });
+  check("laneC history messages text masked for manager",
+    cr.status === 200 && cr.body.records.every(m => !("text" in m) || m.text === "[masked]"),
+    JSON.stringify(cr.body.records[0] || {}).slice(0, 120));
+}
+
+
+// --- P0 closure Lane A: role x collection x field matrix, all 8 roles ---
+{
+  const p0Roles = ["manager", "staff", "sales", "support", "warehouse", "marketer", "viewer"];
+  const p0Tok = { owner: token };
+  for (const role of p0Roles) {
+    let ur = await call("POST", "/api/auth/users",
+      { name: "P0 " + role, email: "p0-" + role + "@test.in", password: "p0-matrix-pass-123", role },
+      { Authorization: "Bearer " + token });
+    ur = await call("POST", "/api/auth/login",
+      { email: "p0-" + role + "@test.in", password: "p0-matrix-pass-123" });
+    p0Tok[role] = ur.body.token;
+  }
+  check("P0 matrix users for all 7 non-owner roles",
+    p0Roles.every(r => !!p0Tok[r]));
+  const piiVisible = { owner: true, manager: false, staff: true, sales: true,
+    support: true, warehouse: false, marketer: false, viewer: false };
+  const monitoringOk = { owner: true, manager: true };
+  const historyOk = { owner: true, manager: true, staff: true, sales: true, support: true };
+  for (const role of ["owner", ...p0Roles]) {
+    const auth = { Authorization: "Bearer " + p0Tok[role] };
+    let gr = await call("GET", "/api/admin/state", null, auth);
+    const fin = gr.body.state.payments.length + gr.body.state.expenses.length +
+      gr.body.state.credits.length + gr.body.state.dayCloses.length;
+    check("P0 " + role + " finance " + (role === "owner" ? "unmasked totals" : "stripped"),
+      gr.status === 200 && (role === "owner"
+        ? gr.body.state.orders.some(o => o.total > 0) : fin === 0), "fin=" + fin);
+    check("P0 " + role + " customer PII " + (piiVisible[role] ? "visible" : "masked"),
+      JSON.stringify(gr.body.state).includes("Zoya Khan") === !!piiVisible[role]);
+    let mr2 = await call("GET", "/api/admin/monitoring", null, auth);
+    check("P0 " + role + " monitoring " + (monitoringOk[role] ? "allowed" : "forbidden"),
+      mr2.status === (monitoringOk[role] ? 200 : 403), mr2.status);
+    let hr = await call("GET", "/api/admin/history?collection=audit&limit=1", null, auth);
+    check("P0 " + role + " history " + (historyOk[role] ? "allowed" : "forbidden"),
+      hr.status === (historyOk[role] ? 200 : 403), hr.status);
+    let er = await call("GET", "/api/admin/export", null, auth);
+    check("P0 " + role + " export " + (role === "owner" ? "allowed" : "forbidden"),
+      er.status === (role === "owner" ? 200 : 403), er.status);
+    // Positive mutation boundary: saving the state as served back is
+    // accepted for every role except read-only viewer.
+    gr = await call("GET", "/api/admin/state", null, auth);
+    let pr3 = await call("PUT", "/api/admin/state",
+      { state: gr.body.state, version: gr.body.version }, auth);
+    check("P0 " + role + " save-back " + (role === "viewer" ? "read-only 403" : "accepted"),
+      pr3.status === (role === "viewer" ? 403 : 200),
+      pr3.status + " " + (pr3.body.error || ""));
+  }
+  const mgrAuth = { Authorization: "Bearer " + p0Tok.manager };
+  // Manager deletion boundary: products/tasks are owner-only deletions.
+  for (const coll of ["products", "tasks"]) {
+    let gr = await call("GET", "/api/admin/state", null, mgrAuth);
+    const st = JSON.parse(JSON.stringify(gr.body.state));
+    st[coll] = st[coll].slice(1);
+    let pr3 = await call("PUT", "/api/admin/state", { state: st, version: gr.body.version }, mgrAuth);
+    check("P0 manager delete " + coll + " forbidden", pr3.status === 403,
+      pr3.status + " " + (pr3.body.error || ""));
+  }
+  // Demo-flag flip guard: owner and manager alike.
+  for (const [role, auth] of [["owner", { Authorization: "Bearer " + token }], ["manager", mgrAuth]]) {
+    let gr = await call("GET", "/api/admin/state", null, auth);
+    const st = JSON.parse(JSON.stringify(gr.body.state));
+    const prod0 = st.products.find(x => !x.demo);
+    prod0.demo = true;
+    let pr3 = await call("PUT", "/api/admin/state", { state: st, version: gr.body.version }, auth);
+    check("P0 " + role + " demo-flag flip forbidden", pr3.status === 403,
+      pr3.status + " " + (pr3.body.error || ""));
+  }
+  // Audit append-only: owner rewriting an entry is refused.
+  {
+    let gr = await call("GET", "/api/admin/state", null, { Authorization: "Bearer " + token });
+    const st = JSON.parse(JSON.stringify(gr.body.state));
+    st.audit[st.audit.length - 1] = { ...st.audit[st.audit.length - 1], detail: "tampered-p0" };
+    let pr3 = await call("PUT", "/api/admin/state", { state: st, version: gr.body.version },
+      { Authorization: "Bearer " + token });
+    check("P0 owner audit rewrite forbidden", pr3.status === 403,
+      pr3.status + " " + (pr3.body.error || ""));
+  }
+  // Veto B1 regression: audit over the 3000 sync cap with a masked
+  // detail inside the capped slice. Unchanged save-back must succeed
+  // for every masked role (manager/warehouse/marketer); rewriting the
+  // masked entry's detail must still be refused, original intact.
+  {
+    const auTotal0 = sqlite.prepare("SELECT COUNT(*) n FROM audit_log").get().n;
+    let seq0 = sqlite.prepare("SELECT COALESCE(MAX(seq),0) m FROM audit_log").get().m;
+    const insVetoAu = sqlite.prepare("INSERT INTO audit_log(id,demo,seq,actor,action,ref,at,data,updated_at) VALUES(?,0,?,'Owner','note',?,'2026-12-09',?,?)");
+    sqlite.exec("BEGIN");
+    for (let i = 0; i < Math.max(0, 3001 - auTotal0); i++)
+      insVetoAu.run("AUD-VETO-B1-FILL-" + i, ++seq0, "veto-b1-fill-" + i,
+        JSON.stringify({ at: "2026-12-09", actor: "Owner", action: "note",
+          ref: "veto-b1-fill-" + i, detail: "fill" }), new Date().toISOString());
+    insVetoAu.run("AUD-VETO-B1-MASKED", ++seq0, "veto-b1-masked",
+      JSON.stringify({ at: "2026-12-09", actor: "Owner", action: "note",
+        ref: "veto-b1-masked", detail: "call 9812345678 once" }), new Date().toISOString());
+    for (let i = 1; i <= 2; i++)
+      insVetoAu.run("AUD-VETO-B1-AFTER-" + i, ++seq0, "veto-b1-after-" + i,
+        JSON.stringify({ at: "2026-12-09", actor: "Owner", action: "note",
+          ref: "veto-b1-after-" + i, detail: "after" }), new Date().toISOString());
+    sqlite.exec("COMMIT");
+    for (const role of ["manager", "warehouse", "marketer"]) {
+      const auth = { Authorization: "Bearer " + p0Tok[role] };
+      let gr = await call("GET", "/api/admin/state", null, auth);
+      const maskedEntry = gr.body.state.audit.find(a => a.ref === "veto-b1-masked");
+      check("veto B1 " + role + " capped audit slice carries masked detail",
+        gr.status === 200 && gr.body.sync.truncated.audit.total > gr.body.state.audit.length &&
+        !!maskedEntry && maskedEntry.detail.includes("[masked]") &&
+        !maskedEntry.detail.includes("9812345678"),
+        JSON.stringify(gr.body.sync.truncated.audit) + " " + (maskedEntry && maskedEntry.detail));
+      let pr3 = await call("PUT", "/api/admin/state",
+        { state: gr.body.state, version: gr.body.version }, auth);
+      check("veto B1 " + role + " unchanged capped masked save-back accepted",
+        pr3.status === 200, pr3.status + " " + (pr3.body.error || ""));
+    }
+    const auBeforeRewrite = sqlite.prepare("SELECT COUNT(*) n FROM audit_log").get().n;
+    for (const role of ["manager", "warehouse", "marketer"]) {
+      const auth = { Authorization: "Bearer " + p0Tok[role] };
+      let gr = await call("GET", "/api/admin/state", null, auth);
+      const st = JSON.parse(JSON.stringify(gr.body.state));
+      st.audit.find(a => a.ref === "veto-b1-masked").detail = "tampered-veto-b1";
+      let pr3 = await call("PUT", "/api/admin/state",
+        { state: st, version: gr.body.version }, auth);
+      check("veto B1 " + role + " capped audit detail rewrite forbidden",
+        pr3.status === 403, pr3.status + " " + (pr3.body.error || ""));
+    }
+    const auAfterRewrite = sqlite.prepare("SELECT COUNT(*) n FROM audit_log").get().n;
+    const origDetail = JSON.parse(sqlite.prepare(
+      "SELECT data FROM audit_log WHERE ref='veto-b1-masked'").get().data).detail;
+    check("veto B1 original audit detail intact, no entries lost/added by rewrites",
+      origDetail === "call 9812345678 once" && auAfterRewrite === auBeforeRewrite,
+      origDetail + " au " + auAfterRewrite + "/" + auBeforeRewrite);
+  }
+  // Veto B2 regression: owner deleting one run from the capped
+  // automationRuns slice must be refused, never silently delete the
+  // truncated prefix; an unchanged capped save-back still succeeds.
+  {
+    let runTotal0 = sqlite.prepare("SELECT COUNT(*) n FROM automation_runs").get().n;
+    if (runTotal0 <= 2000) {
+      const autoRow2 = sqlite.prepare("SELECT id FROM automations LIMIT 1").get();
+      const insVetoRun = sqlite.prepare(
+        "INSERT INTO automation_runs(id,demo,automation_id,date,data,updated_at) VALUES(?,0,?,'2026-12-09',?,?)");
+      sqlite.exec("BEGIN");
+      for (let i = 0; runTotal0 + i <= 2000; i++) {
+        const id = "RUN-VETO-B2-" + i;
+        insVetoRun.run(id, autoRow2.id, JSON.stringify({ id, automationId: autoRow2.id,
+          date: "2026-12-09", triggerRef: "veto-b2", audienceCount: 1, eligibleCount: 0,
+          excludedNoConsent: 0, action: "alert", status: "queued", result: "veto-b2" }),
+          new Date().toISOString());
+      }
+      sqlite.exec("COMMIT");
+      runTotal0 = sqlite.prepare("SELECT COUNT(*) n FROM automation_runs").get().n;
+    }
+    const prefixRunId = sqlite.prepare(
+      "SELECT id FROM automation_runs ORDER BY rowid ASC LIMIT 1").get().id;
+    const ownerAuth = { Authorization: "Bearer " + token };
+    let gr = await call("GET", "/api/admin/state", null, ownerAuth);
+    const st = JSON.parse(JSON.stringify(gr.body.state));
+    check("veto B2 owner automationRuns slice is capped",
+      gr.body.sync.truncated.automationRuns.total === runTotal0 &&
+      st.automationRuns.length < runTotal0,
+      JSON.stringify(gr.body.sync.truncated.automationRuns));
+    st.automationRuns.splice(1000, 1); // delete one run from the slice
+    let pr3 = await call("PUT", "/api/admin/state",
+      { state: st, version: gr.body.version }, ownerAuth);
+    const runAfterDelete = sqlite.prepare("SELECT COUNT(*) n FROM automation_runs").get().n;
+    const prefixAlive = !!sqlite.prepare(
+      "SELECT id FROM automation_runs WHERE id=?").get(prefixRunId);
+    check("veto B2 owner delete-one-from-capped-slice refused, prefix intact",
+      pr3.status === 403 && runAfterDelete === runTotal0 && prefixAlive,
+      pr3.status + " " + (pr3.body.error || "") + " runs " + runAfterDelete + "/" + runTotal0);
+    gr = await call("GET", "/api/admin/state", null, ownerAuth);
+    pr3 = await call("PUT", "/api/admin/state",
+      { state: gr.body.state, version: gr.body.version }, ownerAuth);
+    const runAfterSave = sqlite.prepare("SELECT COUNT(*) n FROM automation_runs").get().n;
+    check("veto B2 owner unchanged capped save-back still accepted",
+      pr3.status === 200 && runAfterSave === runTotal0,
+      pr3.status + " " + (pr3.body.error || "") + " runs " + runAfterSave + "/" + runTotal0);
+  }
+  // Low role cannot create demo records.
+  {
+    const auth = { Authorization: "Bearer " + p0Tok.staff };
+    let gr = await call("GET", "/api/admin/state", null, auth);
+    const st = JSON.parse(JSON.stringify(gr.body.state));
+    st.tasks.push({ id: "TASK-P0-DEMO", title: "demo", demo: true });
+    let pr3 = await call("PUT", "/api/admin/state", { state: st, version: gr.body.version }, auth);
+    check("P0 staff create demo record forbidden", pr3.status === 403,
+      pr3.status + " " + (pr3.body.error || ""));
+  }
+  // Unknown role: safe-default deny, never unfiltered state.
+  {
+    sqlite.prepare("UPDATE users SET role='bogus-role' WHERE email='p0-viewer@test.in'").run();
+    let gr = await call("GET", "/api/admin/state", null,
+      { Authorization: "Bearer " + p0Tok.viewer });
+    check("P0 unknown role denied admin state", gr.status === 403, gr.status);
+    sqlite.prepare("UPDATE users SET role='viewer' WHERE email='p0-viewer@test.in'").run();
+  }
+  // Events dedup: same session+type+clientSeq replay inserts nothing.
+  {
+    const ev = { events: [{ type: "product_view", sessionId: "S-p0-dedup", productId: prod.id, seq: 7 }] };
+    let e1 = await call("POST", "/api/events", ev);
+    let e2 = await call("POST", "/api/events", ev);
+    let e3 = await call("POST", "/api/events",
+      { events: [{ type: "product_view", sessionId: "S-p0-dedup", productId: prod.id, seq: 8 }] });
+    check("P0 events dedup replay accepted 0, new seq accepted 1",
+      e1.body.accepted === 1 && e2.body.accepted === 0 && e3.body.accepted === 1,
+      JSON.stringify([e1.body.accepted, e2.body.accepted, e3.body.accepted]));
+    const dupRows = sqlite.prepare(
+      "SELECT COUNT(*) n FROM analytics_events WHERE dedup_key='S-p0-dedup|view_item|7'").get().n;
+    check("P0 events dedup unique index holds one row", dupRows === 1, "rows=" + dupRows);
+  }
+}
+
 const counts = sqlite.prepare("SELECT (SELECT COUNT(*) FROM orders) o,(SELECT COUNT(*) FROM products) p,(SELECT COUNT(*) FROM analytics_events) e,(SELECT COUNT(*) FROM stock_ledger) l,(SELECT COUNT(*) FROM order_items) oi,(SELECT COUNT(*) FROM variants) v").get();
 console.log("D1 rows", counts);
 check("relational rows present", counts.p === 154 && counts.o >= 1 && counts.oi > 0 && counts.v > 0);

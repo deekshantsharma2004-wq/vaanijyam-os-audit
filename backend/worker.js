@@ -299,6 +299,12 @@ function ensureBackendSchema(db) {
       await db.prepare("CREATE TABLE IF NOT EXISTS rate_limits (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, ip TEXT, at INTEGER)").run();
       await db.prepare("CREATE INDEX IF NOT EXISTS idx_rate_limits_kind_ip_at ON rate_limits(kind, ip, at)").run();
       await db.prepare("CREATE INDEX IF NOT EXISTS idx_rate_limits_at ON rate_limits(at)").run();
+      // Events dedup (P1): unique dedup_key = session|type|clientSeq for
+      // events that carry a client sequence; NULL otherwise (unique index
+      // permits many NULLs), so retries/replays insert nothing twice.
+      try { await db.prepare("ALTER TABLE analytics_events ADD COLUMN dedup_key TEXT").run(); }
+      catch (e) { /* column already present (fresh schema.sql) */ }
+      await db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup_key ON analytics_events(dedup_key)").run();
     })().catch(e => { backendSchemaReady = null; throw e; });
   }
   return backendSchemaReady;
@@ -1128,10 +1134,25 @@ async function handleEvents(db, req) {
   if (!(await rateLimit(db, req, "events", 600, 3600 * 1000)))
     return json(req, 200, { ok: true, accepted: 0 });
   await ensureSeed(db);
+  await ensureBackendSchema(db);
   return await withWriteLock(db, async (lockToken) => {
   const productIds = new Set((await db.prepare("SELECT id FROM products").all()).results.map(r => r.id));
   const websiteOrders = new Set((await db.prepare("SELECT id FROM orders WHERE channel='Website'").all()).results.map(r => r.id));
   const purchaseSeen = new Set((await db.prepare("SELECT data FROM analytics_events WHERE type='purchase'").all()).results.map(r => { try { return JSON.parse(r.data).orderId; } catch { return null; } }));
+  const dedupKeyOf = (e) => {
+    const t = EVENT_TYPE_MAP[e && e.type];
+    if (!t || !Number.isInteger(e.seq)) return null;
+    return (cap(e.sessionId, 60) || "unknown") + "|" + t + "|" +
+      Math.max(0, Math.min(100000, e.seq));
+  };
+  const candidateKeys = [...new Set(list.map(dedupKeyOf).filter(Boolean))];
+  const dedupSeen = new Set();
+  if (candidateKeys.length) {
+    const rows = await db.prepare(
+      "SELECT dedup_key FROM analytics_events WHERE dedup_key IN (" +
+      candidateKeys.map(() => "?").join(",") + ")").bind(...candidateKeys).all();
+    for (const r of rows.results) dedupSeen.add(r.dedup_key);
+  }
   const seq = JSON.parse((await metaGet(db, "seq")) || "{}");
   const stmts = []; let accepted = 0;
   for (const e of list) {
@@ -1140,6 +1161,11 @@ async function handleEvents(db, req) {
     if (e.productId && !productIds.has(cap(e.productId, 60))) continue;
     if (type === "purchase" && (!e.orderId || !websiteOrders.has(cap(e.orderId, 40)) || purchaseSeen.has(cap(e.orderId, 40)))) continue;
     if (type === "purchase") purchaseSeen.add(cap(e.orderId, 40));
+    const dedupKey = dedupKeyOf(e);
+    if (dedupKey) {
+      if (dedupSeen.has(dedupKey)) continue; // replay/retry: already recorded
+      dedupSeen.add(dedupKey);
+    }
     seq.event = (seq.event || 0) + 1;
     const rec = {
       id: "EVT-" + seq.event, date: istToday(),
@@ -1158,8 +1184,8 @@ async function handleEvents(db, req) {
     if (Number.isInteger(e.seq)) rec.clientSeq = Math.max(0, Math.min(100000, e.seq));
     if (type === "purchase" && e.orderId) rec.orderId = cap(e.orderId, 40);
     stmts.push(db.prepare(
-      "INSERT INTO analytics_events(id,demo,type,date,session_id,source,product_id,data,updated_at) VALUES(?,0,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING"
-    ).bind(rec.id, rec.type, rec.date, rec.sessionId, rec.source, rec.productId || null, JSON.stringify(rec), nowIso()));
+      "INSERT INTO analytics_events(id,demo,type,date,session_id,source,product_id,data,updated_at,dedup_key) VALUES(?,0,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING"
+    ).bind(rec.id, rec.type, rec.date, rec.sessionId, rec.source, rec.productId || null, JSON.stringify(rec), nowIso(), dedupKey));
     accepted++;
   }
   if (accepted) {
@@ -1799,7 +1825,7 @@ function authorizeLowRolePut(current, incoming, role) {
    paginated-events UI exists. The remaining scale wall is orders/
    customers/ledger in the full-state payload (benchmark ~2163 orders);
    that needs the migration plan, not an events cut. */
-const SYNC_CAPS = { events: 5000, audit: 3000, ledger: 8000 };
+const SYNC_CAPS = { events: 5000, audit: 3000, ledger: 8000, automationRuns: 2000 };
 const SYNC_PAYLOAD_BUDGET = 5_000_000;
 function capStateForSync(state) {
   const caps = { ...SYNC_CAPS };
@@ -1821,10 +1847,16 @@ function capStateForSync(state) {
   }
   return { state: capped, sync: { truncated, caps, payloadBytesApprox: bytes } };
 }
-function reconstructAppendOnly(currentList, incomingList, keyFn) {
+function reconstructAppendOnly(currentList, incomingList, keyFn, currentKeyFn) {
   const cur = currentList || [], inc = incomingList || [];
   if (!Array.isArray(inc) || !cur.length) return inc;
-  const curKeys = cur.map(keyFn), incKeys = inc.map(keyFn);
+  // currentKeyFn (optional) keys the server copy differently from the
+  // client's copy — used for masked audit slices, where the client
+  // legitimately carries scrubbed detail: alignment compares against
+  // the server-masked form, while the restored prefix is always the
+  // unmasked server entries, so a detail rewrite still breaks
+  // alignment and is refused by the append-only prefix check below.
+  const curKeys = cur.map((x, i) => (currentKeyFn || keyFn)(x, i)), incKeys = inc.map(keyFn);
   // Candidate overlaps: inc[k-1] aligns with cur's last entry.
   for (let k = Math.min(cur.length, inc.length); k >= 1; k--) {
     if (incKeys[k - 1] !== curKeys[cur.length - 1]) continue;
@@ -1841,9 +1873,44 @@ function reconstructAppendOnly(currentList, incomingList, keyFn) {
   }
   return inc;
 }
+/* Capped-but-mutable log (automationRuns: queued runs can be cancelled):
+   same suffix alignment as reconstructAppendOnly, but the client's slice
+   wins for records it carries, so cancellations/appends survive while the
+   truncated prefix is restored. A save that cannot be aligned (a run
+   deleted from, or reordered within, the capped slice) must never fall
+   through to the raw slice — that silently deletes the unseen prefix.
+   When the client demonstrably carried only a capped slice (it holds no
+   more existing records than the sync slice length, yet the server list
+   is longer), return null and the caller refuses the save. A client that
+   carried more than a slice (full list / export) may still delete. */
+function reconstructCappedMutable(currentList, incomingList, keyFn, cappedSliceLength) {
+  const cur = currentList || [], inc = incomingList || [];
+  if (!Array.isArray(inc) || !cur.length) return inc;
+  const curKeys = cur.map(keyFn), incKeys = inc.map(keyFn);
+  for (let k = Math.min(cur.length, inc.length); k >= 1; k--) {
+    if (incKeys[k - 1] !== curKeys[cur.length - 1]) continue;
+    let match = true;
+    for (let i = 0; i < k; i++)
+      if (incKeys[i] !== curKeys[cur.length - k + i]) { match = false; break; }
+    if (!match) continue;
+    if (k >= 100 || k === inc.length) return [...cur.slice(0, cur.length - k), ...inc];
+    break; // alignment too small to trust: fall through to the capped check
+  }
+  const sliceLength = typeof cappedSliceLength === "function"
+    ? cappedSliceLength() : cappedSliceLength;
+  if (Number.isInteger(sliceLength) && cur.length > sliceLength) {
+    const curKeySet = new Set(curKeys);
+    const carried = incKeys.filter(key => curKeySet.has(key)).length;
+    if (carried <= sliceLength) return null;
+  }
+  return inc;
+}
 async function handleAdmin(db, req, path, env) {
   const user = await authUser(db, req);
   if (!user) return fail(req, 401, "Please sign in.");
+  // Safe default: a role outside the matrix gets nothing (never the
+  // unfiltered workspace a missing STRIPPED/PROTECTED entry would imply).
+  if (!ROLE_PERMISSIONS[user.role]) return fail(req, 403, "Your role has no admin access.");
   await ensureSeed(db);
   if (path === "/api/admin/monitoring" && req.method === "GET") {
     if (!roleCan(user.role, "monitoring"))
@@ -1915,14 +1982,22 @@ async function handleAdmin(db, req, path, env) {
     if (!roleCan(user.role, "history"))
       return fail(req, 403, "Your role cannot view full history.");
     const q = new URL(req.url).searchParams;
-    const tables = { audit: ["audit_log", "seq ASC"], ledger: ["stock_ledger", "rowid ASC"], events: ["analytics_events", "rowid ASC"] };
-    const entry = tables[q.get("collection") || ""];
-    if (!entry) return fail(req, 422, "collection must be audit, ledger or events.");
+    const tables = { audit: ["audit_log", "seq ASC"], ledger: ["stock_ledger", "rowid ASC"],
+      events: ["analytics_events", "rowid ASC"], automationRuns: ["automation_runs", "rowid ASC"],
+      backupLog: ["backup_log", "rowid ASC"], messages: ["messages", "rowid ASC"] };
+    const collection = q.get("collection") || "";
+    const entry = tables[collection];
+    if (!entry) return fail(req, 422, "collection must be audit, ledger, events, automationRuns, backupLog or messages.");
     const limit = Math.max(1, Math.min(500, parseInt(q.get("limit") || "100", 10) || 100));
     const offset = Math.max(0, parseInt(q.get("offset") || "0", 10) || 0);
-    const totalRow = await db.prepare(`SELECT COUNT(*) AS n FROM ${entry[0]}`).first();
-    const rows = await db.prepare(`SELECT data FROM ${entry[0]} ORDER BY ${entry[1]} LIMIT ? OFFSET ?`)
-      .bind(limit, offset).all();
+    // messages is the derived per-conversation table: optional exact filter
+    // so one chat thread pages without loading every conversation.
+    const convId = collection === "messages" ? cap(q.get("conversationId"), 80) : "";
+    const where = convId ? " WHERE conversation_id=?" : "";
+    const whereBinds = convId ? [convId] : [];
+    const totalRow = await db.prepare(`SELECT COUNT(*) AS n FROM ${entry[0]}${where}`).bind(...whereBinds).first();
+    const rows = await db.prepare(`SELECT data FROM ${entry[0]}${where} ORDER BY ${entry[1]} LIMIT ? OFFSET ?`)
+      .bind(...whereBinds, limit, offset).all();
     let records = rows.results.map(r => JSON.parse(r.data));
     if (!roleCan(user.role, "historyPii")) { // everyone except owner, manager included
       // History is an audit/stock/event log, not a contact book: these
@@ -1939,6 +2014,7 @@ async function handleAdmin(db, req, path, env) {
         if (!rec || typeof rec !== "object") return rec;
         const out = { ...rec };
         for (const f of ["detail", "note", "title"]) if (f in out) out[f] = maskPin(out[f]);
+        if (collection === "messages" && "text" in out) out.text = "[masked]";
         return out;
       });
     }
@@ -2001,10 +2077,33 @@ async function handleAdmin(db, req, path, env) {
       // Capped-sync reconstruction: a client that loaded a truncated
       // audit/ledger slice saves slice+appends; restore full history so
       // the save cannot delete the truncated prefix.
+      // Masked roles (manager/warehouse/marketer) received the audit
+      // slice with PII scrubbed from detail (and actor/ref) plus PIN
+      // masking, exactly as filterStateForRole does on GET. Key the
+      // server copy in that same masked form so an unchanged capped
+      // save-back aligns; the restored prefix stays unmasked, and any
+      // detail rewrite breaks alignment -> append-only 403 below.
+      const auditKey = a => JSON.stringify([a && a.at, a && a.actor, a && a.action, a && a.ref, a && a.detail]);
+      let auditCurrentKey = auditKey;
+      if ((user.role === "manager" || user.role === "warehouse" || user.role === "marketer") &&
+          Array.isArray(incoming.audit) && Array.isArray(current.audit) && current.audit.length) {
+        const maskPin = (v) => typeof v === "string"
+          ? v.replace(/(?<!\d)[1-9]\d{5}(?!\d)/g, "[masked]") : v;
+        // Only the suffix the client could have carried needs masking.
+        const start = Math.max(0, current.audit.length - incoming.audit.length);
+        const maskedSuffix = scrubPii(current.audit.slice(start), collectPiiStrings(current))
+          .map(a => ({ ...a, detail: maskPin(a && a.detail) }));
+        auditCurrentKey = (a, i) => auditKey(i >= start ? maskedSuffix[i - start] : a);
+      }
       incoming.audit = reconstructAppendOnly(current.audit, incoming.audit,
-        a => JSON.stringify([a && a.at, a && a.actor, a && a.action, a && a.ref]));
+        auditKey, auditCurrentKey);
       incoming.ledger = reconstructAppendOnly(current.ledger, incoming.ledger,
         e => e && e.id);
+      incoming.automationRuns = reconstructCappedMutable(current.automationRuns,
+        incoming.automationRuns, r => r && r.id,
+        () => capStateForSync(current).state.automationRuns.length);
+      if (incoming.automationRuns === null)
+        return fail(req, 403, "Automation run history cannot be deleted or reordered from a capped save. Reload the workspace and try again; no data was changed.");
       for (const k of STRIPPED[user.role] || []) incoming[k] = current[k];
       if (user.role === "warehouse" || user.role === "marketer" || user.role === "manager") {
         // Manager/warehouse/marketer GET payload is PII-masked/scrubbed; restore
@@ -2110,21 +2209,45 @@ async function handleAdmin(db, req, path, env) {
       }
       const prefixOk = (a, bb) => Array.isArray(a) && a.length >= bb.length &&
         bb.every((r, i) => JSON.stringify(r) === JSON.stringify(a[i]));
-      // backupLog append-only for non-owners
-      if (user.role !== "owner" && !prefixOk(incoming.backupLog, current.backupLog))
-        return fail(req, 403, "Backup log history cannot be rewritten.");
+      // Append-only history is server-enforced for EVERY role, owner
+      // included (P1): audit/ledger/backupLog entries can never be
+      // rewritten or deleted via PUT. Restoring an older export (its
+      // history is a strict prefix of current) retains current history
+      // instead of rolling it back; a divergent history is refused.
+      // Server-side flows that legitimately prune (reset-demo) do not
+      // go through PUT and snapshot first.
+      for (const [key, label] of [["backupLog", "Backup log"], ["audit", "Audit"], ["ledger", "Stock ledger"]]) {
+        if (prefixOk(incoming[key], current[key])) continue;
+        if (user.role === "owner" && prefixOk(current[key], incoming[key])) { incoming[key] = current[key]; continue; }
+        return fail(req, 403, label + " history cannot be rewritten.");
+      }
+      // Demo-flag flip guard (P1), every role: an existing record's demo
+      // flag is immutable via PUT, so real records can never be marked
+      // sample (and purged by reset-demo) nor samples laundered as real.
+      // New demo records from acting on demo parents stay possible for
+      // owner/manager; low roles cannot create demo records at all.
+      for (const key of ALL_COLLECTIONS) {
+        const curById = new Map((current[key] || []).filter(r => r && r.id != null).map(r => [r.id, r]));
+        for (const r of incoming[key] || []) {
+          const before = r && curById.get(r.id);
+          if (before && !!before.demo !== !!r.demo)
+            return fail(req, 403, "Sample/real status of existing " + key + " records cannot be changed.");
+        }
+      }
       // Deletion guard: non-owners cannot delete protected records.
+      // Manager boundary is explicit: no deletions of business records
+      // at all (products/tasks/content included) — deletion is owner-only.
       if (user.role !== "owner") {
         const noDelete = ["orders", "customers", "leads", "chats", "returns", "credits", "payments", "expenses", "shipments", "vendors", "purchaseOrders", "sitePages", "siteBanners", "campaigns", "issues", "reviews"];
+        if (user.role === "manager") noDelete.push(
+          "products", "tasks", "customerNotes", "feedback", "waitlist",
+          "automations", "automationRuns", "messageTemplates", "flows",
+          "contentPosts", "staff");
         for (const key of noDelete) {
           const incIds = new Set((incoming[key] || []).map(r => r && r.id));
           const deleted = (current[key] || []).filter(r => !incIds.has(r.id));
           if (deleted.length) return fail(req, 403, "Your role cannot delete " + key + " records.");
         }
-        if (!prefixOk(incoming.audit, current.audit))
-          return fail(req, 403, "Audit history cannot be rewritten.");
-        if (!prefixOk(incoming.ledger, current.ledger))
-          return fail(req, 403, "Stock ledger history cannot be rewritten.");
         if (incoming.today !== current.today && incoming.today !== istToday())
           return fail(req, 403, "Workspace date cannot be changed.");
       }

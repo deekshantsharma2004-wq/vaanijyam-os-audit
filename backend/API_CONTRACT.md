@@ -90,8 +90,10 @@ revenue figures zeroed and customer PII masked server-side, and bulk
 export/snapshots are owner-only. Whether manager should see
 finance/PII is a **pending founder policy decision**; relaxing it
 requires changing `ROLE_PERMISSIONS` and this contract together —
-never the UI alone. Until then manager screens that show finance/
-customer modules will show empty/masked data by design.
+never the UI alone. Manager UI mirrors the safe default (no finance/
+backup/staff/integrations modules, no export) and manager cannot delete
+business records (products/tasks/content included) — deletion is owner-only.
+Unknown roles are denied admin access outright.
 
 - `GET /api/auth/status` -> `{ok:true, setupRequired:bool}`
 - `POST /api/auth/setup` `{name,email,password}` — only when zero users
@@ -116,9 +118,9 @@ customer modules will show empty/masked data by design.
 ## Admin (Bearer required; 401 without)
 
 - `GET /api/admin/state` -> `{ok:true, state, version, user,
-  sync:{truncated:{events|audit|ledger:{returned,total}}, caps,
+  sync:{truncated:{events|audit|ledger|automationRuns:{returned,total}}, caps,
   payloadBytesApprox}}`. Append-only history is capped for sync
-  (events 5000 / audit 3000 / ledger 8000, payload budget ~5 MB; full history
+  (events 5000 / audit 3000 / ledger 8000 / automationRuns 2000, payload budget ~5 MB; full history
   via `/api/admin/history`). Finance collections stripped for every
   non-owner role (manager included); manager/warehouse/marketer/viewer
   payloads are PII-masked + whole-payload scrubbed, and
@@ -130,16 +132,23 @@ customer modules will show empty/masked data by design.
   Stale version -> 409 `{ok:false,error:"state_conflict",version:current}`.
   Oversize -> 413 `{ok:false,code:"state_too_large",error}` (no data changed).
   Viewer: 403 (read-only). Server-owned: events never rewritten by a save;
-  capped audit/ledger slices are reconstructed so saves cannot delete
-  history; seq counters never go backwards; appended audit entries are
+  capped audit/ledger slices are reconstructed (masked audit detail is
+  aligned against the server-masked copy) so saves cannot delete history,
+  and capped automationRuns slice mutations/appends merge with the
+  truncated prefix restored — a capped slice that deletes or reorders
+  runs is refused 403 rather than deleting the unseen prefix; seq
+  counters never go backwards; appended audit entries are
   actor/date-restamped server-side; a `state_saved` audit row is appended.
   Role guards: manager cannot change `staff` or finance collections,
   and masked finance/PII fields in a manager save are restored
   server-side (tamper = no-op, never a wipe); staff/sales/support/warehouse/
   marketer have protected collections + field-level diff authorisation +
-  deletion bans + audit/ledger/backupLog append-only (see worker.js
-  PROTECTED/FIELD_ALLOW). Owner is unrestricted by design (known residual:
-  owner PUT can rewrite audit/ledger — protect the owner credential).
+  deletion bans (see worker.js PROTECTED/FIELD_ALLOW). Audit/ledger/
+  backupLog are append-only for EVERY role incl. owner: divergent rewrite
+  403; restoring an older export retains current history. Demo-flag flips
+  on existing records never take effect: 403 where the flip reaches the
+  guard, and a 200 no-op where masked-role server restore reverts it
+  first (e.g. a manager order flip on a field-allowlisted collection).
   Saves are one atomic D1 batch (diff + CAS/lock guard inside the batch).
 - `POST /api/copilot` `{question}` (≤300 chars, 60/hr/IP) ->
   `{ok:true, intent, answer, source, period, evidence:[],
@@ -148,10 +157,10 @@ customer modules will show empty/masked data by design.
   Manager Copilot runs on the manager-filtered state with a non-finance
   role, so it cannot leak revenue/PII or report masked zeros as real.
   Audit stores intent+role+time only, never the question text.
-- `GET /api/admin/history?collection=audit|ledger|events&limit=1..500&offset=n`
+- `GET /api/admin/history?collection=audit|ledger|events|automationRuns|backupLog|messages&limit=1..500&offset=n[&conversationId=]`
   (owner/manager/staff/sales/support) -> `{ok:true, collection, records,
   total, limit, offset, hasMore}`. Bad collection: 422. Records are
-  PII-masked for every role except owner (manager included).
+  PII-masked for every role except owner (manager included; message text fully masked).
 - `POST /api/admin/cod-expiry/run` (owner/manager) ->
   `{ok:true, expired:[orderId...]}`; idempotent (second run no-op).
 - `POST /api/admin/snapshot` (owner) -> 201 `{ok:true, snapshot:{id,

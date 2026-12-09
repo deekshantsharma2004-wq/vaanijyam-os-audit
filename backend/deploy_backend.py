@@ -5,7 +5,14 @@ Steps (idempotent, re-runnable, no upload retry loops):
   1. Resolve account id via the custom.cloudflare surrogate credential.
   2. Ensure D1 database "vaanijyam-db" exists; capture its database id.
   3. Apply backend/schema.sql via the D1 query API (idempotent DDL only:
-     CREATE TABLE/INDEX IF NOT EXISTS).
+     CREATE TABLE/INDEX IF NOT EXISTS). Before the schema statements, run
+     COLUMN_MIGRATIONS: for each (table, column) added after a table first
+     shipped, PRAGMA table_info(<table>) is checked and the column is
+     ALTERed in if the existing table lacks it. Without this, CREATE TABLE
+     IF NOT EXISTS is a no-op on the live table and a later CREATE INDEX
+     on the new column (analytics_events.dedup_key) fails the deploy.
+     On a fresh DB the table does not exist yet, the check is a no-op, and
+     schema.sql creates the table with the column included.
   4. Build the Worker bundle: backend/worker.js with the marker
      /*__CORE_JS__*/ replaced by ../copy/admin/core.js (if present).
   5. Upload Worker "vaanijyam-api" (PUT multipart, D1 binding "DB"),
@@ -31,6 +38,7 @@ calls and no writes.
 """
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -56,6 +64,14 @@ COMPATIBILITY_DATE = "2025-01-01"
 # Hourly: scheduled() expires unverified COD reservations each run and
 # snapshots only when the newest snapshot is >24h old (daily snapshot).
 CRON_EXPRESSIONS = ["0 * * * *"]
+# Columns added to a table after that table first shipped live. schema.sql
+# carries them in CREATE TABLE (fresh DBs), but CREATE TABLE IF NOT EXISTS
+# never adds them to an existing table, so the deploy adds them first
+# (see ensure_column_migrations). (table, column, type) — hardcoded only,
+# never user input. Add future post-launch columns here AND in schema.sql.
+COLUMN_MIGRATIONS = [
+    ("analytics_events", "dedup_key", "TEXT"),
+]
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -189,7 +205,7 @@ def load_schema_statements():
                 body = body.split("*/", 1)[1]
             else:
                 break
-        head = " ".join(body.split()[:5]).upper()
+        head = " ".join(body.split()[:6]).upper()
         if not (head.startswith("CREATE TABLE IF NOT EXISTS")
                 or head.startswith("CREATE INDEX IF NOT EXISTS")
                 or head.startswith("CREATE UNIQUE INDEX IF NOT EXISTS")):
@@ -214,15 +230,58 @@ def ensure_database(account_id):
     return db_id
 
 
+def d1_query(account_id, db_id, sql):
+    """Run one SQL statement via the D1 query API; return result rows."""
+    resp = call("POST",
+                f"/accounts/{account_id}/d1/database/{db_id}/query",
+                {"sql": sql})
+    rows = []
+    for part in resp.get("result") or []:
+        if isinstance(part, dict) and part.get("success") is False:
+            fail(f"D1 query failed: {sql[:200]} :: "
+                 f"{json.dumps(part)[:1000]}")
+        if isinstance(part, dict):
+            rows.extend(part.get("results") or [])
+    return rows
+
+
+def ensure_column_migrations(account_id, db_id):
+    """Add post-launch columns to existing tables, before schema.sql runs.
+
+    Idempotent: a missing table (fresh DB — schema.sql creates it with the
+    column) and an already-present column are both no-ops. A newly added
+    column is all-NULL, so the unique index schema.sql creates on it
+    (idx_events_dedup_key) cannot conflict with existing rows.
+    """
+    for table, column, col_type in COLUMN_MIGRATIONS:
+        if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", ident)
+                   for ident in (table, column, col_type)):
+            fail(f"bad COLUMN_MIGRATIONS entry: {(table, column, col_type)}")
+        rows = d1_query(account_id, db_id, f"PRAGMA table_info({table})")
+        if not rows:
+            print(f"migration: {table} does not exist yet; schema.sql "
+                  f"creates it with {column}")
+            continue
+        if column in {row.get("name") for row in rows}:
+            print(f"migration: {table}.{column} already present")
+            continue
+        d1_query(account_id, db_id,
+                 f"ALTER TABLE {table} ADD COLUMN {column} {col_type}")
+        print(f"migration: added {table}.{column} {col_type} "
+              "(existing table predates the column)")
+
+
 def apply_schema(account_id, db_id, statements):
+    # Column migrations first: schema.sql indexes dedup_key, which an
+    # existing analytics_events table does not have until this runs.
+    ensure_column_migrations(account_id, db_id)
     for idx, stmt in enumerate(statements, 1):
-        resp = call("POST",
-                    f"/accounts/{account_id}/d1/database/{db_id}/query",
-                    {"sql": stmt})
-        for part in resp.get("result") or []:
-            if isinstance(part, dict) and part.get("success") is False:
-                fail(f"schema statement {idx}/{len(statements)} failed: "
-                     f"{json.dumps(part)[:1000]}")
+        try:
+            d1_query(account_id, db_id, stmt)
+        except SystemExit:
+            print(f"schema statement {idx}/{len(statements)} failed",
+                  file=sys.stderr)
+            raise
     print(f"schema applied: {len(statements)} statement(s)")
 
 
@@ -333,7 +392,9 @@ def dry_run():
     print(f" 1. GET {API}/accounts (surrogate) -> account id")
     print(f" 2. Ensure D1 database {DB_NAME!r} "
           f"(GET list, POST create if absent)")
-    print(f" 3. Apply {SCHEMA_SQL} via D1 query API, statement by statement")
+    print(f" 3. Column migrations {COLUMN_MIGRATIONS} (PRAGMA table_info "
+          "check, ALTER TABLE ADD COLUMN if an existing table lacks it), "
+          f"then apply {SCHEMA_SQL} via D1 query API, statement by statement")
     print(f" 4. Bundle {WORKER_JS}, replacing {CORE_MARKER} with {CORE_JS}")
     print(f" 5. PUT {API}/accounts/{{id}}/workers/scripts/{WORKER_NAME} "
           f"(multipart, D1 binding DB, compatibility {COMPATIBILITY_DATE}, "

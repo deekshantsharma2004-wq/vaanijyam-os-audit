@@ -3700,7 +3700,7 @@
 
   /* ---------- Data & Backup ---------- */
   function viewBackup() {
-    var canExport = !!(currentUser && ['owner', 'manager'].indexOf(currentUser.role) !== -1) && !ui.previewRole;
+    var canExport = !!(currentUser && currentUser.role === 'owner') && !ui.previewRole; // manager safe default: export owner-only (server-enforced)
     var canImport = !!(currentUser && currentUser.role === 'owner') && !ui.previewRole;
     var summary = Core.backupSummary(state);
     var kinds = Object.keys(Core.EXPORT_KINDS);
@@ -4885,8 +4885,8 @@
     });
     all('[data-export]').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        if (!currentUser || ['owner', 'manager'].indexOf(currentUser.role) === -1 || ui.previewRole) {
-          toast('Export is restricted to Owner and Manager roles.', true); return;
+        if (!currentUser || currentUser.role !== 'owner' || ui.previewRole) {
+          toast('Export is restricted to the Owner role.', true); return;
         }
         var kind = btn.getAttribute('data-export');
         var content = kind === 'json' ? Core.exportJson(state) : Core.exportCsv(state, kind);

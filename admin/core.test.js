@@ -1278,6 +1278,27 @@ function main() {
     eq(st.audit[st.audit.length - 1].actor, 'Warehouse Assistant (sample)');
   });
 
+  check('P0 role matrix: 8 roles, manager safe default mirrors server', () => {
+    const roles = ['owner','manager','staff','sales','support','warehouse','marketer','viewer'];
+    for (const r of roles) assert.ok(Core.rolePermissions(r).length > 0, r);
+    eq(Core.rolePermissions('bogus-role').length, 0);
+    // Manager: no finance/backup/staff/integrations surfaces or exports
+    // until founder policy decides otherwise (server enforces the same).
+    for (const perm of ['view.finance','view.backup','view.staff','view.integrations',
+        'finance.expense','customers.export','data.export','data.restore',
+        'staff.manage','integrations.manage'])
+      assert.ok(!Core.rolePermissions('manager').includes(perm), 'manager ' + perm);
+    for (const perm of ['view.orders','view.customers','view.auditlog','orders.transition','audit.view'])
+      assert.ok(Core.rolePermissions('manager').includes(perm), 'manager keeps ' + perm);
+    assert.ok(!Core.modulesForRole('manager').includes('finance'));
+    assert.ok(Core.modulesForRole('owner').includes('finance'));
+    assert.ok(Core.rolePermissions('owner').includes('data.export'));
+    for (const r of roles.slice(1))
+      assert.ok(!Core.rolePermissions(r).includes('data.export'), r + ' no data.export');
+    assert.ok(!Core.modulesForRole('viewer').includes('finance'));
+    assert.ok(!Core.modulesForRole('marketer').includes('finance'));
+  });
+
   check('shipping: queues derive from orders, COD list reconciles to Finance, DEMO AWB', () => {
     const st = Core.seedState(products);
     for (const o of st.orders.filter(o => ['packed', 'shipped', 'delivered'].includes(o.status))) {
@@ -1965,9 +1986,9 @@ function main() {
 
   check('copilot R1/R2: summary money finance-only, evidence role-filtered all intents', () => {
     const st = Core.seedState(products);
-    const nonFinance = ['staff', 'warehouse', 'sales', 'support', 'viewer', 'marketer'];
+    const nonFinance = ['manager', 'staff', 'warehouse', 'sales', 'support', 'viewer', 'marketer']; // manager: safe default, founder policy pending
     // Positive control: finance-permitted roles still see today's value.
-    for (const role of ['owner', 'manager']) {
+    for (const role of ['owner']) {
       const s = Core.copilotAnswer(st, 'aaj ka summary do', role);
       assert.ok(s.answer.includes('₹') && s.answer.includes('order value'),
         role + ' summary must keep finance figure: ' + s.answer);

@@ -54,12 +54,12 @@ deadline; P1 before staff/scale; P2 quality/algorithm depth; P3 polish.
 
 | ID | Gap | Evidence status | Unblock |
 |---|---|---|---|
-| P0-1 | **Checker veto open**: latest local build not independently re-verified, not deployed, pack not updated | BLOCKED (execution-risk notice; reaudit read-only) | Explicit founder approval to process/execute flagged workspace content, or fresh checker session; then §7 re-verify list in full |
-| P0-2 | **Deployed ≠ local**: R1/R2 + Lane A/B/C fixes not live; live build identity only proven for the earlier 98/127 round | Lane-reported | Single-deployer batched deploy (Worker; Pages only if frontend changed) + live hash/health/unauth/webhook verify |
+| P0-1 | **Checker veto superseded**: fresh checker PASS, deployed Pages 375d2a36 (~01:03 IST), pack commit a2d3c3e (RELEASE_EVIDENCE_2026-12-10.md). Residual: P0-closure Lane A delta local pending parent deploy/push + re-verify | Baseline CLOSED; delta OPEN | Parent single deploy/push, then live smoke re-check |
+| P0-2 | **Deployed baseline = 375d2a36 / commit a2d3c3e** (R1/R2 + Lane A/B/C live, smoke recorded). Residual delta: P0-closure Lane A local only | RELEASE_EVIDENCE_2026-12-10.md | Parent single deploy/push of delta + live smoke re-check |
 | P0-3 | **Fake-COD stock-lock**: Turnstile connect-ready, not connected; per-phone cap + 48h TTL + cron mitigate only | Lane-reported; health `not_connected` | Founder/owner keys per runbook §3 (site-key var first, secret second) **or** written founder-accepted COD-only pilot risk + daily fake-order sweep |
 | P0-4 | **Client data missing**: garment measurements (154), delivery charge/timeline/COD zones, PIN checker checks nothing, support email/GSTIN, 21 no-photo products listed, credit validity | UNVERIFIED/absent in code | Client asks answered or founder written pilot waiver; hide no-photo from grids; remove/replace PIN checker |
 | P0-5 | **Whole-state sync wall**: admin PUT 413 at ≈2,163 orders (200@2,000 / 413@2,200 measured locally); GET 4.71MB@1k; monitoring thresholds trip ~530–730 orders | Lane-reported local benchmark; real-D1 UNVERIFIED | Benchmark Phase 0 now (events/audit/ledger SQL-slice, retention, balances table, indexed expiry), Phase 1 domain writes before ~2,000 orders |
-| P0-6 | **Manager near-owner + staff PII**: manager full PII/finance via PUT (export/snapshot/reset/user-create now 403 lane-reported); staff/sales/support full PII in state GET | Policy decision pending | Founder/owner decides manager-money access; then enforce + role×field matrix test; minimum before non-owner logins |
+| P0-6 | **Manager safe default enforced + matrix-tested** (finance stripped, PII masked, export/snapshot/reset/user-create/deletions 403, UI mirrors server; all-8-role harness matrix). Staff/sales/support still see operational PII in state GET by design | Founder policy decision pending (manager finance/PII) | Founder decides; relaxing = server+contract+UI together |
 | P0-7 | **Backup RPO**: in-D1 snapshots don't survive D1/account loss; offsite weekly ⇒ worst-case RPO ~7 days; Worker-bound restore + offsite decrypt + owner re-setup unproven | DB-layer restore lane-reported proven (35.76s fresh-DB machine RTO, synthetic); rest UNVERIFIED | Founder decides offsite cadence (that decision *is* RPO); staging-Worker restore drill timed end-to-end |
 | P0-8 | **Monitoring not connected**: thresholds/endpoint/logging built lane-reported; alert receiver unset, no external uptime/error tracking | `not_connected` honestly reported | Founder picks receiver/tool (free tier first); alert on health 503, snapshot age, payload size |
 | P0-9 | **Cloudflare plan / real-D1 limits unknown**: query-per-invocation, batch size, CPU/memory under large diffs | UNVERIFIED | Confirm plan; staging load/atomicity proof on real D1 before volume |
@@ -67,16 +67,13 @@ deadline; P1 before staff/scale; P2 quality/algorithm depth; P3 polish.
 
 ### P1 — before adding staff / scale / promises
 
-- **Append-only server audit**: audit action/detail still client-authored; owner/manager
-  can rewrite history within validateState rules (fabricated-credit hole closed
-  lane-reported, price/audit-content edits remain). Structural fix, not another validator rule.
+- **Append-only server audit**: audit/ledger/backupLog rewrite now 403 for every role incl. owner (P0-closure Lane A, harness-tested); appended audit entries still client-authored but actor/date server-restamped + server `state_saved` row. Structural per-record API remains the scale fix.
 - **Auth hardening**: 7-day sessionStorage bearer, no MFA/idle timeout, PBKDF2 100k
   (< OWASP 600k guidance), length-only passwords, no forced change, login-throttle
   owner-lockout DoS, setup endpoint has no setup token (safe only while ≥1 user exists),
   schema drift (`users.disabled` via ALTER, not in schema.sql).
 - **Events path**: append-only ingest still under global write lock + parse-all-purchases
-  dedupe scan; no retention/pruning (events ≈48% of full-state bytes). Off-lock + indexed
-  dedupe + rollup/retention (benchmark Phase 0).
+  dedupe scan; no retention/pruning (events ≈48% of full-state bytes). Indexed dedupe DONE locally (unique dedup_key, P0-closure Lane A); off-lock + rollup/retention remain (benchmark Phase 0).
 - **Catalogue/stock reads**: ledger replay per catalogue request; exact per-size stock
   ≤1000 competitor-visible; materialised `stock_balances` (Phase 0).
 - **Real courier AWB may fail validateState** (benchmark side-observation: AWB must be
@@ -85,8 +82,7 @@ deadline; P1 before staff/scale; P2 quality/algorithm depth; P3 polish.
   non-owner history full-loads state for PII scrub (negates pagination).
 - **Warehouse stock mint**: manual adjustment up to 100,000 units, self-authored note,
   no dual control/approval threshold.
-- **Demo-flag flip**: manager/owner PUT can mark a real record `demo:true`; later reset
-  deletes it. Forbid flips on existing records; pre-reset snapshot exists lane-reported.
+- **Demo-flag flip**: CLOSED locally (P0-closure Lane A) — flips on existing records 403 for every role, harness-tested; pending parent deploy.
 - **Finance depth**: cash-contribution only; no period parameter, COGS/profit, GST/tax/
   discount/shipping fields, courier-fee/remittance/UTR reconciliation, credit expiry.
   Honest labelling (`profit:null, complete:false`) must stay until model exists.

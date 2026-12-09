@@ -21,7 +21,11 @@ CREATE TABLE IF NOT EXISTS finance_entries (id TEXT PRIMARY KEY, demo INTEGER DE
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, status TEXT, due TEXT, data TEXT NOT NULL, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS automations (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, key_name TEXT, status TEXT, data TEXT NOT NULL, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS automation_runs (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, automation_id TEXT, date TEXT, data TEXT NOT NULL, updated_at TEXT);
-CREATE TABLE IF NOT EXISTS analytics_events (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, type TEXT, date TEXT, session_id TEXT, source TEXT, product_id TEXT, data TEXT NOT NULL, updated_at TEXT);
+-- dedup_key was added after analytics_events first shipped: fresh DBs get it
+-- here; existing DBs get it from deploy_backend.py COLUMN_MIGRATIONS (PRAGMA
+-- check + ALTER) BEFORE this file's idx_events_dedup_key index is applied.
+-- Applying this file alone to a pre-dedup_key DB fails at that index.
+CREATE TABLE IF NOT EXISTS analytics_events (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, type TEXT, date TEXT, session_id TEXT, source TEXT, product_id TEXT, data TEXT NOT NULL, updated_at TEXT, dedup_key TEXT);
 CREATE TABLE IF NOT EXISTS audit_log (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, seq INTEGER, actor TEXT, action TEXT, ref TEXT, at TEXT, data TEXT NOT NULL, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS reviews (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, product_id TEXT, rating INTEGER, status TEXT, data TEXT NOT NULL, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS feedback (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, score INTEGER, date TEXT, data TEXT NOT NULL, updated_at TEXT);
@@ -46,6 +50,7 @@ CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_product ON stock_ledger(product_id, size);
 CREATE INDEX IF NOT EXISTS idx_events_type_date ON analytics_events(type, date);
 CREATE INDEX IF NOT EXISTS idx_events_session ON analytics_events(session_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup_key ON analytics_events(dedup_key);
 CREATE INDEX IF NOT EXISTS idx_leads_source_status ON leads(source, status);
 CREATE INDEX IF NOT EXISTS idx_customers_phone ON customers(phone);
 CREATE INDEX IF NOT EXISTS idx_audit_seq ON audit_log(seq);

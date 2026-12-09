@@ -3498,8 +3498,16 @@
   function viewPerms(keys) { return keys.map(function (k) { return 'view.' + k; }); }
   var ROLE_DEFS = [
     { key: 'owner', label: 'Owner', permissions: allPermissions() },
+    /* Manager SAFE DEFAULT (founder policy pending, 2026-12-10): UI
+       mirrors the server matrix (worker.js ROLE_PERMISSIONS) — no
+       finance, no customer-PII export, no data export/restore, no
+       staff/integrations/backup surfaces. Server enforces regardless;
+       relaxing manager needs founder decision + server + contract +
+       this list changed together, never the UI alone. */
     { key: 'manager', label: 'Manager', permissions: allPermissions().filter(function (p) {
-        return p !== 'staff.manage' && p !== 'integrations.manage'; }) },
+        return ['view.finance', 'view.backup', 'view.staff', 'view.integrations',
+          'finance.expense', 'customers.export', 'data.export', 'data.restore',
+          'staff.manage', 'integrations.manage'].indexOf(p) === -1; }) },
     { key: 'sales', label: 'Sales', permissions: viewPerms(['action', 'copilot', 'tasks', 'orders', 'shipping', 'returns', 'leads', 'inbox', 'support', 'customers', 'inventory', 'products'])
         .concat(['orders.transition']) },
     { key: 'support', label: 'Support', permissions: viewPerms(['action', 'copilot', 'tasks', 'orders', 'returns', 'inbox', 'support', 'customers', 'reviews']) },
