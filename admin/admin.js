@@ -29,7 +29,8 @@
     shipTab: 'to-pack', previewRole: null, signedInName: '',
     auditArea: 'all', auditActor: 'all', auditQ: '', auditPage: 1,
     inboxFilter: 'all', taskFilter: 'all', purchaseFilter: 'all', reviewFilter: 'all', highlightId: null, highlightSelector: null, listPage: {},
-    importPreview: null, importState: null, acShowAll: false, openCreateOrder: false
+    importPreview: null, importState: null, acShowAll: false, openCreateOrder: false,
+    opsPrintMode: null, opsPrintIds: []
   };
 
   /* [key, label, group, iconId] */
@@ -62,6 +63,7 @@
     ['settings', 'Settings', 'System', 'i-settings']
   ];
   function moduleLabel(key) {
+    if (key === 'notifications') return 'Notification Centre';
     var m = MODULES.filter(function (x) { return x[0] === key; })[0];
     return m ? m[1] : key;
   }
@@ -174,7 +176,7 @@
     'credits', 'expenses', 'tasks', 'audit', 'events', 'leads', 'contentPosts',
     'customerNotes', 'automations', 'automationRuns', 'reviews', 'feedback',
     'campaigns', 'issues', 'messageTemplates', 'flows', 'waitlist', 'staff',
-    'shipments', 'sitePages', 'siteBanners', 'vendors', 'purchaseOrders', 'backupLog'];
+    'shipments', 'sitePages', 'siteBanners', 'vendors', 'purchaseOrders', 'backupLog', 'dayCloses'];
   function hasDemoRecords(keys) {
     if (!state) return false;
     if ((keys || SAMPLE_COLLECTIONS)
@@ -516,6 +518,9 @@
     return MODULES.filter(function (m) { return allowed.indexOf(m[0]) !== -1; });
   }
   function canViewModule(key) {
+    // Notification Centre is a topbar view (not a sidebar module);
+    // core filters its items to the signed-in role's modules.
+    if (key === 'notifications') return !!currentUser;
     return visibleModules().some(function (m) { return m[0] === key; });
   }
   function capCount(n) { return n > 99 ? '99+' : String(n); }
@@ -617,7 +622,8 @@
       intelligence: viewIntelligence, leads: viewLeads, socials: viewSocials,
       automations: viewAutomations, reviews: viewReviews, outreach: viewOutreach,
       support: viewSupport, shipping: viewShipping, sitecontent: viewSiteContent,
-      purchases: viewPurchases, staff: viewStaff, auditlog: viewAuditLog, backup: viewBackup
+      purchases: viewPurchases, staff: viewStaff, auditlog: viewAuditLog, backup: viewBackup,
+      notifications: viewNotifications
     };
     $('topbar-title').textContent = moduleLabel(ui.module);
     Array.prototype.forEach.call(document.querySelectorAll('[data-quick]'), function (b) {
@@ -627,6 +633,15 @@
     });
     var qdot = $('quick-inbox-dot');
     if (qdot) { var cc = counts(); qdot.hidden = !(cc && cc.unreadChats > 0); }
+    var bellCount = $('bell-count');
+    if (bellCount && Core.notificationCentre) {
+      try {
+        var ncUnread = Core.notificationCentre(state,
+          { roleKey: currentRole(), userName: currentName() }).unreadCount;
+        bellCount.textContent = capCount(ncUnread);
+        bellCount.hidden = !ncUnread;
+      } catch (e) { bellCount.hidden = true; }
+    }
     var chip = $('workspace-chip');
     if (chip) chip.textContent = hasDemoRecords()
       ? 'Live workspace · sample records flagged' : 'Live workspace';
@@ -640,7 +655,7 @@
           'Your real login role is enforced by the server; this preview only changes what is shown. ' +
           '<button type="button" class="btn btn-ghost btn-sm" data-preview-role="">Exit preview</button></div>'
         : '';
-      $('view').innerHTML = previewBanner + (views[ui.module] || viewAction)();
+      $('view').innerHTML = previewBanner + festivalBannerHtml() + (views[ui.module] || viewAction)();
     } catch (e) {
       $('view').innerHTML = pageHead(moduleLabel(ui.module)) +
         '<div class="empty" role="alert">This view could not be loaded from the records. Counts are hidden rather than shown as zero. Please reload the page.</div>';
@@ -861,7 +876,7 @@
     var todayOrders = arr(state.orders).filter(function (o) {
       return o.status !== 'cancelled' && String(o.createdAt || '').slice(0, 10) === today;
     });
-    var todayRevenue = todayOrders.reduce(function (n, o) { return n + num(o.total); }, 0);
+    var todayOrderValue = todayOrders.reduce(function (n, o) { return n + num(o.total); }, 0);
     var todayCustomers = arr(state.customers).filter(function (cu) {
       return String(cu.joined || '').slice(0, 10) === today;
     }).length;
@@ -884,7 +899,7 @@
     var sampleTag = hasDemoRecords(['orders', 'customers'])
       ? ' <span class="badge badge-sample" title="Totals include sample records">Sample</span>' : '';
     var maxDay = last7.reduce(function (n, d) { return Math.max(n, num(d.value)); }, 0) || 1;
-    var trend = '<div class="trend" role="img" aria-label="Revenue trend, last 7 days: ' +
+    var trend = '<div class="trend" role="img" aria-label="Order value trend, last 7 days: ' +
       last7.map(function (d) { return fmtDate(d.date) + ' ' + money(d.value); }).join(', ') + '">' +
       last7.map(function (d) {
         var h = Math.max(4, Math.round(100 * num(d.value) / maxDay));
@@ -933,10 +948,11 @@
       '<span class="pulse-sub">' + items.length + (items.length === 1 ? ' item needs' : ' items need') +
       ' attention today.</span></span>' +
       '<span class="pulse-side" aria-hidden="true">' +
-      '<span><strong>' + money(rev7) + '</strong> Revenue (7D)</span>' +
+      '<span><strong>' + money(rev7) + '</strong> Order value (7D)</span>' +
       '<span><strong>' + ord7 + '</strong> Orders (7D)</span>' +
       '<span><strong>' + cust7 + '</strong> New customers (7D)</span></span>' +
       '<span class="pulse-chev" aria-hidden="true"><svg class="icon"><use href="#i-chev-r"/></svg></span></button>' +
+      lane2ActionHtml() + myQueueSection() + dayCloseSection() +
       '<div class="ac-grid">' +
       '<div class="ac-stats">' +
       statCard('New Orders', c.newOrders, 'orders', 'new', 'i-cart', 'rose',
@@ -969,7 +985,7 @@
       '<span class="badge">' + esc(shortDate(today)) + '</span></div>' +
       '<div class="today-grid">' +
       '<div class="today-cell">' + iconChip('i-orders', 'green') + '<span><strong>' + todayOrders.length + '</strong><small>Orders</small></span></div>' +
-      '<div class="today-cell">' + iconChip('i-finance', 'green') + '<span><strong>' + money(todayRevenue) + '</strong><small>Revenue</small></span></div>' +
+      '<div class="today-cell">' + iconChip('i-finance', 'green') + '<span><strong>' + money(todayOrderValue) + '</strong><small>Order value</small></span></div>' +
       '<div class="today-cell">' + iconChip('i-customers', 'rose') + '<span><strong>' + todayCustomers + '</strong><small>New Customers</small></span></div>' +
       '</div><p class="muted small ac-note">Orders placed today, cancelled excluded.' +
       (hasDemoRecords(['orders', 'customers']) ? ' Includes sample records.' : '') + '</p></section>' +
@@ -993,11 +1009,11 @@
       '<span class="badge">Computed</span></div>' +
       '<div class="health-grid"><div class="health-nums">' +
       '<div><span>Orders</span><strong>' + ord7 + '</strong></div>' +
-      '<div><span>Revenue</span><strong>' + money(rev7) + '</strong> ' + pctDelta(rev7, revPrev) + '</div>' +
+      '<div><span>Order value</span><strong>' + money(rev7) + '</strong> ' + pctDelta(rev7, revPrev) + '</div>' +
       '<div><span>New customers</span><strong>' + cust7 + '</strong></div>' +
       '<div><span>Returns pending</span><strong>' + num(c.returnsPending) + '</strong></div>' +
       '</div>' + trend + '</div>' +
-      '<p class="muted small ac-note">Revenue is order value by order date, cancelled excluded.' +
+      '<p class="muted small ac-note">Order value is gross order total by order date (incl. unpaid COD), cancelled excluded. Not collected cash.' +
       (hasDemoRecords(['orders', 'customers']) ? ' Includes sample records.' : '') + '</p></section>' +
       '<section class="card ac-card ac-activity"><div class="ac-card-head"><h3>Activity Timeline</h3>' +
       '<button type="button" class="link-btn" data-go-module="auditlog">View All ›</button></div>' +
@@ -1012,8 +1028,592 @@
       '</div></div>';
   }
 
+  /* ---------- Lane 2: notifications, digest, guard, saved views,
+     festival banner, Copilot drafts (logic in core.js) ---------- */
+  function currentRole() { return currentUser ? currentUser.role : 'viewer'; }
+  function currentName() {
+    return (currentUser && currentUser.name) || ui.signedInName || 'Admin';
+  }
+  function evidenceBtn(e) {
+    return '<button type="button" class="btn btn-ghost btn-sm" data-evidence-module="' +
+      esc(e.module) + '" data-evidence-ref="' + esc(e.refId) + '">' + esc(e.label) +
+      (e.demo ? ' (Sample)' : '') + '</button>';
+  }
+  function festivalBannerHtml() {
+    if (!Core.festivalStatus) return '';
+    var f;
+    try { f = Core.festivalStatus(state); } catch (e) { return ''; }
+    if (!f.enabled) return '';
+    return '<div class="festival-banner" role="status"><strong>Festival mode</strong> ' +
+      esc(f.banner) + '</div>';
+  }
+  function lane2ActionHtml() {
+    var html = '';
+    try {
+      var nc = Core.notificationCentre(state, { roleKey: currentRole(), userName: currentName() });
+      html += '<section class="card lane2-strip"><div class="lane2-main">' +
+        '<strong>Notifications</strong><span class="muted small">' + nc.unreadCount +
+        ' unread of ' + nc.totalCount + ' computed from current records. Nothing is sent externally.</span></div>' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-go-module="notifications">Open Notification Centre</button></section>';
+    } catch (e) { /* strip hidden rather than showing wrong counts */ }
+    var digest = null;
+    try { digest = Core.ownerExceptionDigest(state, currentRole()); } catch (e) { digest = null; }
+    if (digest) {
+      html += '<section class="card lane2-digest"><div class="ac-card-head"><h3>Owner exception digest</h3>' +
+        '<span class="badge">Computed ' + esc(fmtDate(digest.generatedAt)) + '</span></div>' +
+        (digest.sections.length
+          ? '<div class="lane2-list">' + digest.sections.map(function (s) {
+              return '<div class="lane2-row"><div class="lane2-main"><strong>' + esc(s.title) +
+                '</strong><span class="muted small">' + s.count + ' record(s)' +
+                (s.amount != null ? ' · ' + money(s.amount) : '') + ' — ' + esc(s.detail) +
+                '</span><span class="lane2-evidence">' + s.evidence.map(evidenceBtn).join(' ') +
+                '</span></div><button type="button" class="btn btn-ghost btn-sm" data-go-module="' +
+                esc(s.module) + '">Open</button></div>';
+            }).join('') + '</div>'
+          : emptyBox('No exceptions in the current records.')) +
+        '<p class="muted small">' + esc(digest.basis) + '</p></section>';
+    }
+    return html;
+  }
+  function viewNotifications() {
+    var nc = Core.notificationCentre(state, { roleKey: currentRole(), userName: currentName() });
+    var rows = nc.items.map(function (n) {
+      var kind = n.severity === 'high' ? 'bad' : n.severity === 'medium' ? 'warn' : '';
+      return '<article class="row-card lane2-row' + (n.read ? ' lane2-read' : '') + '">' +
+        '<div class="lane2-main"><span class="row-title">' + esc(n.title) + '</span> ' +
+        badge(label(n.severity), kind) + demoBadge(n) +
+        (n.read ? ' ' + badge('Read', 'ok') : '') +
+        '<div class="muted small">' + esc(n.detail) +
+        (n.at ? ' · ' + esc(fmtDate(n.at)) : '') + '</div></div>' +
+        '<div class="actions">' + evidenceBtn({ label: 'Open record', module: n.module, refId: n.refId }) +
+        (n.read || isReadOnly() ? '' :
+          '<button type="button" class="btn btn-ghost btn-sm" data-notif-read="' + esc(n.id) + '">Mark read</button>') +
+        '</div></article>';
+    }).join('');
+    return pageHead('Notification Centre',
+        'Computed from current records for your role. Nothing is sent externally.' +
+        sampleMixNote()) +
+      '<div class="toolbar"><span class="muted small">' + nc.unreadCount + ' unread of ' +
+      nc.totalCount + ' notification(s)' +
+      (nc.totalCount > nc.items.length ? ' (showing first ' + nc.items.length + ')' : '') +
+      '</span>' + (nc.unreadCount && !isReadOnly()
+        ? '<button type="button" class="btn btn-primary btn-sm" data-notif-read-all="1">Mark all read</button>' : '') +
+      '</div>' +
+      (rows ? '<div class="row-list">' + rows + '</div>'
+        : emptyBox('No notifications from the current records for your role.')) +
+      '<p class="muted small">' + esc(nc.basis) + ' Read state is saved per user.</p>';
+  }
+  function guardVisible() {
+    return currentRole() !== 'warehouse' && currentRole() !== 'viewer';
+  }
+  function orderGuardOf(o) {
+    if (!guardVisible() || !Core.orderGuard) return null;
+    try { return Core.orderGuard(state, o); } catch (e) { return null; }
+  }
+  function guardBadge(o) {
+    var g = orderGuardOf(o);
+    if (!g || g.level === 'clear' || g.level === 'low') return '';
+    return ' ' + badge('Guard: ' + g.flags.length + ' flag(s)',
+      g.level === 'high' ? 'bad' : 'warn');
+  }
+  function guardHtml(o) {
+    var g = orderGuardOf(o);
+    if (!g) return '';
+    if (!g.flags.length) {
+      return '<h3>Order guard</h3><p class="muted small">No address, duplicate or RTO flags on this order.</p>';
+    }
+    return '<h3>Order guard — review before dispatch</h3><ul class="timeline">' +
+      g.flags.map(function (f) {
+        return '<li>' + badge(label(f.severity), f.severity === 'high' ? 'bad' : f.severity === 'medium' ? 'warn' : '') +
+          ' <strong>' + esc(f.label) + '</strong> — ' + esc(f.detail) +
+          ' <span class="muted small">Evidence: ' + esc(f.evidence.join(', ')) + '</span></li>';
+      }).join('') + '</ul>';
+  }
+  function currentFilters(module) {
+    var map = {
+      orders: { orderFilter: ui.orderFilter }, returns: { returnFilter: ui.returnFilter },
+      leads: { leadFilter: ui.leadFilter }, tasks: { taskFilter: ui.taskFilter },
+      shipping: { shipTab: ui.shipTab }, support: { issueFilter: ui.issueFilter },
+      inventory: { invLowOnly: !!ui.invLowOnly, invConfirmOnly: !!ui.invConfirmOnly, invSearch: ui.invSearch || '' },
+      reviews: { reviewFilter: ui.reviewFilter }, purchases: { purchaseFilter: ui.purchaseFilter },
+      inbox: { inboxFilter: ui.inboxFilter }
+    };
+    return map[module] || {};
+  }
+  function applySavedFilters(module, filters) {
+    var f = filters || {};
+    if (module === 'orders' && f.orderFilter) ui.orderFilter = f.orderFilter;
+    if (module === 'returns' && f.returnFilter) ui.returnFilter = f.returnFilter;
+    if (module === 'leads' && f.leadFilter) ui.leadFilter = f.leadFilter;
+    if (module === 'tasks' && f.taskFilter) ui.taskFilter = f.taskFilter;
+    if (module === 'shipping' && f.shipTab) ui.shipTab = f.shipTab;
+    if (module === 'support' && f.issueFilter) ui.issueFilter = f.issueFilter;
+    if (module === 'reviews' && f.reviewFilter) ui.reviewFilter = f.reviewFilter;
+    if (module === 'purchases' && f.purchaseFilter) ui.purchaseFilter = f.purchaseFilter;
+    if (module === 'inbox' && f.inboxFilter) ui.inboxFilter = f.inboxFilter;
+    if (module === 'inventory') {
+      ui.invLowOnly = !!f.invLowOnly; ui.invConfirmOnly = !!f.invConfirmOnly;
+      ui.invSearch = f.invSearch || ''; ui.invPage = 1;
+    }
+  }
+  function savedViewsBar(module) {
+    if (!Core.listSavedViews) return '';
+    var views = [];
+    try { views = Core.listSavedViews(state, module); } catch (e) { views = []; }
+    var chips = views.map(function (v) {
+      var mine = v.createdBy === currentName() ||
+        currentRole() === 'owner' || currentRole() === 'manager';
+      return '<span class="saved-view-chip"><button type="button" class="chip" data-saved-view="' +
+        esc(v.id) + '" data-saved-module="' + esc(module) + '" title="Saved by ' +
+        esc(v.createdBy) + '">' + esc(v.name) + '</button>' +
+        (mine && !isReadOnly()
+          ? '<button type="button" class="chip saved-view-del" data-saved-view-del="' + esc(v.id) +
+            '" aria-label="Delete saved view ' + esc(v.name) + '">×</button>' : '') + '</span>';
+    }).join('');
+    return '<div class="saved-views"><span class="muted small">Saved views</span>' +
+      (chips || '<span class="muted small">none yet</span>') +
+      (isReadOnly() ? '' :
+        '<form class="inline-form saved-view-form" data-saved-view-form="' + esc(module) + '">' +
+        '<label class="sr-only" for="sv-' + esc(module) + '">Saved view name</label>' +
+        '<input id="sv-' + esc(module) + '" name="name" type="text" maxlength="60" placeholder="Name this filter view" required>' +
+        '<button type="submit" class="btn btn-ghost btn-sm">Save current filters</button></form>') +
+      '</div>';
+  }
+  function copilotDraftsHtml() {
+    var drafts = arr(state.settings && state.settings.copilotDrafts).slice().reverse();
+    var open = drafts.filter(function (d) { return d.status === 'draft'; }).length;
+    var rows = drafts.slice(0, 20).map(function (d) {
+      var kind = d.status === 'approved' ? 'ok' : d.status === 'rejected' ? 'bad' : 'warn';
+      return '<article class="row-card"><div class="row-head"><div><span class="row-title">' +
+        esc(d.title) + '</span> ' + badge(label(d.status), kind) +
+        '<div class="muted small">Proposed by ' + esc(d.createdBy) + ' · ' + esc(fmtDate(d.createdAt)) +
+        (d.decidedBy ? ' · decided by ' + esc(d.decidedBy) + ' · ' + esc(fmtDate(d.decidedAt)) : '') +
+        '</div></div></div><p class="muted small">' + esc(d.body) + '</p>' +
+        '<div class="actions">' + arr(d.evidence).map(evidenceBtn).join(' ') +
+        (d.status === 'draft' && currentRole() === 'owner' && !isReadOnly()
+          ? '<button type="button" class="btn btn-primary btn-sm" data-draft-decide="approved" data-draft-id="' +
+            esc(d.id) + '">Approve (records decision only)</button>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-draft-decide="rejected" data-draft-id="' +
+            esc(d.id) + '">Reject</button>'
+          : d.status === 'draft'
+            ? '<span class="muted small">Owner approval required. Approval never executes the action.</span>' : '') +
+        '</div></article>';
+    }).join('');
+    return '<section class="section"><div class="ac-card-head"><h3>Action drafts (' + open +
+      ' awaiting owner approval)</h3>' +
+      (isReadOnly() ? '' :
+        '<button type="button" class="btn btn-ghost btn-sm" data-draft-generate="1">Generate drafts from records</button>') +
+      '</div><p class="muted small">Drafts are proposals computed from records. ' +
+      'Approving records the owner decision in the audit log — it never sends a message, ' +
+      'moves money, or changes an order. Do the approved action in its module.</p>' +
+      (rows ? '<div class="row-list">' + rows + '</div>'
+        : emptyBox('No action drafts yet. Generate drafts from current records.')) + '</section>';
+  }
+  function festivalSettingsHtml() {
+    var f = (state.settings && state.settings.festival) || {};
+    var status = null;
+    try { status = Core.festivalStatus(state); } catch (e) { status = null; }
+    return '<section class="section card"><h3>Festival mode</h3>' +
+      '<p class="muted small">Internal admin banner with cutoff/capacity state. ' +
+      'It is not published to the storefront and does not block orders.</p>' +
+      (status && status.enabled ? '<p class="muted small">' + esc(status.banner) + '</p>' : '') +
+      '<form id="festival-form" class="form-grid">' +
+      '<div><label for="fest-enabled">Festival mode</label><select id="fest-enabled">' +
+      '<option value="off"' + (!f.enabled ? ' selected' : '') + '>Off</option>' +
+      '<option value="on"' + (f.enabled ? ' selected' : '') + '>On</option></select></div>' +
+      '<div><label for="fest-name">Festival name</label><input id="fest-name" type="text" maxlength="80" value="' +
+      esc(f.name || '') + '" placeholder="e.g. Diwali"></div>' +
+      '<div><label for="fest-starts">Starts</label><input id="fest-starts" type="date" value="' +
+      esc(f.startsDate || '') + '"></div>' +
+      '<div><label for="fest-cutoff">Order cutoff date</label><input id="fest-cutoff" type="date" value="' +
+      esc(f.cutoffDate || '') + '"></div>' +
+      '<div><label for="fest-capacity">Capacity (orders, blank = not set)</label>' +
+      '<input id="fest-capacity" type="number" min="1" max="100000" step="1" value="' +
+      esc(f.capacityOrders == null ? '' : f.capacityOrders) + '"></div>' +
+      '</div><div class="actions"><button type="submit" class="btn btn-primary">Save festival mode</button></div></form></section>';
+  }
+
   /* ---------- Orders ---------- */
   function isCod(order) { return /cod|cash/.test(norm(order.paymentMethod)); }
+  /* ---------- Lane 1 operations UI (COD desk, bulk/pick/print, NDR,
+     day-close, My Queue, returns QC/exchange hold). Logic in core.js;
+     this layer only renders records + evidence and calls core. ------- */
+  function opsRole() {
+    return (typeof currentRole === 'function') ? currentRole()
+      : (currentUser ? currentUser.role : 'viewer');
+  }
+  function activeStaff() {
+    return arr(state.staff).filter(function (m) { return m.status === 'active'; });
+  }
+  function slaChip(record, hours) {
+    if (!Core.slaStatus) return '';
+    var s;
+    try { s = Core.slaStatus(record, { now: todayStr(), slaHours: hours }); }
+    catch (e) { return ''; }
+    if (!s || s.status === 'unknown' || s.status === 'closed') return '';
+    var kind = s.status === 'breached' ? 'bad' : (s.status === 'due-soon' ? 'warn' : 'ok');
+    return ' ' + badge('SLA ' + label(s.status), kind);
+  }
+  function assignControl(kind, record, hours) {
+    var staff = activeStaff();
+    var current = record.assignedTo || record.assignee || '';
+    var opts = '<option value="">Unassigned</option>' + staff.map(function (m) {
+      return '<option value="' + esc(m.id) + '"' +
+        (current === m.name ? ' selected' : '') + '>' + esc(m.name) +
+        ' (' + esc(label(m.roleKey)) + ')</option>';
+    }).join('');
+    return '<span class="ops-assign"><span class="muted small">Assigned: ' +
+      esc(current || 'nobody') + '</span>' + slaChip(record, hours || 24) +
+      (isReadOnly() ? '' :
+        ' <label class="sr-only" for="assign-' + esc(kind) + '-' + esc(record.id) +
+        '">Assign ' + esc(record.id) + '</label>' +
+        '<select id="assign-' + esc(kind) + '-' + esc(record.id) + '" data-assign-select="' +
+        esc(kind) + ':' + esc(record.id) + '">' + opts + '</select>' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-assign-btn="' +
+        esc(kind) + ':' + esc(record.id) + '">Assign</button>') + '</span>';
+  }
+  function phoneLinks(order, cust) {
+    var raw = order.customerPhone || (cust && cust.phone) || '';
+    var digits = String(raw).replace(/\D/g, '').slice(-10);
+    if (digits.length !== 10) {
+      return '<span class="muted small">Phone not available for your role / not on record.</span>';
+    }
+    var text = encodeURIComponent('Hello, please confirm your Cash on Delivery order ' +
+      order.id + ' of Rs ' + Math.max(0, num(order.total) - num(order.creditApplied)) +
+      '. Reply Confirm, Change address, or Cancel.');
+    return '<a class="btn btn-ghost btn-sm" href="tel:+91' + digits + '">Call ' +
+      esc(raw) + '</a> ' +
+      '<a class="btn btn-ghost btn-sm" target="_blank" rel="noopener" href="https://wa.me/91' +
+      digits + '?text=' + text + '">WhatsApp (opens app)</a>';
+  }
+  function codDeskSection() {
+    if (!Core.codDeskQueue) return '';
+    var queue = [], metrics = null;
+    try { queue = Core.codDeskQueue(state); metrics = Core.codConfirmationMetrics(state); }
+    catch (e) { return ''; }
+    var shown = queue.slice(0, 25);
+    var rows = shown.map(function (row) {
+      var o = row.order, cust = row.customer, conf = row.confirmation;
+      var last = conf.attempts.length ? conf.attempts[conf.attempts.length - 1] : null;
+      var riskKind = row.risk.band === 'high' ? 'bad' : (row.risk.band === 'medium' ? 'warn' : 'ok');
+      return '<article class="row-card ops-cod-row" data-row-id="' + esc(o.id) + '">' +
+        '<div class="row-head"><div><span class="row-title">' + esc(o.id) + '</span> ' +
+        statusBadge(o.status) + demoBadge(o) + ' ' +
+        badge('Risk ' + row.risk.score + ' · ' + label(row.risk.band), riskKind) +
+        (row.risk.managerConfirmRequired ? ' ' + badge('Manager must confirm', 'bad') : '') +
+        '<div class="muted small">' + esc(cust ? cust.name : 'Unknown customer') +
+        (cust && cust.city ? ' · ' + esc(cust.city) : '') + ' · ordered ' +
+        fmtDate(o.createdAt) + ' · ' + row.ageDays + 'd waiting</div>' +
+        '<div class="small">' + arr(o.items).map(function (it) {
+          return esc(it.name || it.productId) + ' (' + esc(it.size) + ' × ' + num(it.qty) + ')';
+        }).join(', ') + '</div>' +
+        (row.risk.reasons.length
+          ? '<ul class="ops-evidence">' + row.risk.reasons.map(function (r) {
+              return '<li>+' + r.points + ' ' + esc(r.evidence) + '</li>';
+            }).join('') + '</ul>'
+          : '<p class="muted small">No risk signals on record.</p>') +
+        '<p class="muted small">Attempts: ' + conf.attempts.length +
+        (last ? ' · last: ' + esc(label(last.outcome)) + ' via ' + esc(label(last.channel)) +
+          ' on ' + fmtDate(last.at) + ' by ' + esc(last.by || '—') : ' · none logged yet') +
+        (conf.nextRetryAt ? ' · retry ' + esc(fmtDate(conf.nextRetryAt)) : '') +
+        ' · status ' + esc(label(conf.status)) + '</p>' +
+        '<p>' + phoneLinks(o, cust) + '</p>' + assignControl('order', o, 24) +
+        '</div><div><strong>' + money(row.risk.codDue) + '</strong>' +
+        '<div class="muted small">COD due</div></div></div>' +
+        (isReadOnly() ? '' :
+          '<form class="ops-form" data-cod-attempt-form="' + esc(o.id) + '">' +
+          '<label>Channel<select name="channel"><option value="call">Call</option>' +
+          '<option value="whatsapp">WhatsApp (manual)</option><option value="in-person">In person</option></select></label>' +
+          '<label>Outcome<select name="outcome">' +
+          [['confirmed', 'Customer confirmed'], ['no-answer', 'No answer'],
+           ['wrong-number', 'Wrong number'], ['retry-later', 'Retry later'],
+           ['address-fixed', 'Address fixed'], ['cancelled-by-customer', 'Customer cancelled']]
+            .map(function (x) { return '<option value="' + x[0] + '">' + x[1] + '</option>'; }).join('') +
+          '</select></label>' +
+          '<label>Note<input name="note" type="text" maxlength="300" placeholder="What did the customer say?"></label>' +
+          '<label>Retry date<input name="nextRetryAt" type="date"></label>' +
+          '<details class="ops-fix"><summary>Address fix (only for “Address fixed”)</summary>' +
+          '<label>Address<input name="fixAddress" type="text" maxlength="300"></label>' +
+          '<label>City<input name="fixCity" type="text" maxlength="80"></label>' +
+          '<label>PIN<input name="fixPin" type="text" inputmode="numeric" maxlength="6"></label></details>' +
+          '<button type="submit" class="btn btn-primary btn-sm">Log attempt</button></form>') +
+        '</article>';
+    }).join('');
+    return '<section class="section ops-section" id="cod-desk"><div class="row-head">' +
+      '<h3>COD Confirmation Desk (' + queue.length + ' to confirm)</h3>' +
+      '<span class="muted small">Sorted by risk, then wait. No confirmation, no dispatch. ' +
+      'WhatsApp links open the app on this device — WhatsApp API is not connected.</span></div>' +
+      (metrics ? '<p class="muted small">Attempts logged: ' + metrics.attempts +
+        ' · confirmed: ' + metrics.confirmed +
+        (metrics.confirmationRatePct != null
+          ? ' · confirmation rate ' + metrics.confirmationRatePct + '%' : '') +
+        (metrics.attemptsPerConfirmed != null
+          ? ' · ' + metrics.attemptsPerConfirmed + ' attempts/confirmed' : '') +
+        ' · cancelled at confirmation: ' + metrics.cancelledByCustomer +
+        ' · unreachable: ' + metrics.unreachable +
+        '. Rate counts resolved confirmations only; pre-desk confirmations have no attempt log.' +
+        sampleMixNote(['orders']) + '</p>' : '') +
+      (queue.length > shown.length
+        ? '<p class="muted small">Showing first ' + shown.length + ' of ' + queue.length + '.</p>' : '') +
+      (rows ? '<div class="row-list">' + rows + '</div>'
+        : emptyBox('No COD orders waiting for confirmation.')) + '</section>';
+  }
+  function bulkBarHtml(scope) {
+    if (isReadOnly()) return '';
+    var staffOpts = '<option value="">Assign selected to…</option>' + activeStaff().map(function (m) {
+      return '<option value="' + esc(m.id) + '">' + esc(m.name) + '</option>';
+    }).join('');
+    return '<div class="toolbar ops-bulk" role="group" aria-label="Bulk actions">' +
+      '<span class="muted small">Select orders below, then:</span>' +
+      (scope === 'orders'
+        ? '<button type="button" class="btn btn-primary btn-sm" data-bulk-action="confirm">Bulk confirm</button>' +
+          '<button type="button" class="btn btn-ghost btn-sm" data-bulk-action="pack">Bulk pack</button>'
+        : '<button type="button" class="btn btn-primary btn-sm" data-bulk-action="pack">Bulk pack</button>') +
+      '<label class="sr-only" for="bulk-assign-' + scope + '">Bulk assign</label>' +
+      '<select id="bulk-assign-' + scope + '" data-bulk-assign-select>' + staffOpts + '</select>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-bulk-assign>Bulk assign</button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-ops-print="pick">Pick list</button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-ops-print="labels">Labels / packing slips</button>' +
+      '<span class="muted small" data-bulk-result></span></div>';
+  }
+  function opsPrintSection() {
+    if (!ui.opsPrintMode || !Core.pickList) return '';
+    var ids = arr(ui.opsPrintIds);
+    var head = '<div class="toolbar ops-no-print"><strong>' +
+      (ui.opsPrintMode === 'pick' ? 'Pick list' : 'Labels / packing slips') + '</strong>' +
+      '<button type="button" class="btn btn-primary btn-sm" data-ops-do-print>Print</button>' +
+      '<button type="button" class="btn btn-ghost btn-sm" data-ops-print-close>Close print view</button>' +
+      '<span class="muted small">Courier not connected — AWB is manual entry only.</span></div>';
+    if (ui.opsPrintMode === 'pick') {
+      var pick = Core.pickList(state, ids);
+      return '<section class="section ops-print" id="ops-print">' + head +
+        '<p class="muted small">' + pick.orderIds.length + ' order(s), ' + pick.totalUnits +
+        ' unit(s). Walk the shelf once, tick each line.' +
+        (pick.skipped.length ? ' Skipped: ' + pick.skipped.map(function (s) {
+          return esc(s.id) + ' (' + esc(s.reason) + ')'; }).join('; ') : '') + '</p>' +
+        (pick.rows.length
+          ? '<div class="table-wrap"><table><thead><tr><th>☐</th><th>Product</th><th>Size</th>' +
+            '<th class="num">Qty</th><th>Orders</th></tr></thead><tbody>' +
+            pick.rows.map(function (r) {
+              return '<tr><td>☐</td><td>' + esc(r.name) + '</td><td>' + esc(r.size) +
+                '</td><td class="num">' + r.qty + '</td><td>' + esc(r.orderIds.join(', ')) + '</td></tr>';
+            }).join('') + '</tbody></table></div>'
+          : emptyBox('Nothing pickable in the selection. Select confirmed orders first.')) +
+        '</section>';
+    }
+    var slips = Core.packingSlips(state, ids);
+    return '<section class="section ops-print" id="ops-print">' + head +
+      (slips.length ? '<div class="ops-labels">' + slips.map(function (s) {
+        if (!s.ok) return '<article class="ops-label">' + esc(s.id) + ' — ' + esc(s.error) + '</article>';
+        return '<article class="ops-label"><div class="row-head"><span class="row-title">' +
+          esc(s.id) + '</span>' + (s.demo ? ' ' + badge('Sample', 'sample') : '') +
+          '<strong>' + (s.paymentMethod === 'COD' ? 'COD ' + money(s.codDue) : 'Prepaid') +
+          '</strong></div>' +
+          '<p><strong>' + esc(s.customerName || 'Name not available for your role') + '</strong>' +
+          (s.phone ? ' · ' + esc(s.phone) : '') + '<br>' +
+          (s.address ? esc(s.address) + '<br>' : '<span class="muted">Address not on record / masked for your role — do not dispatch from this label alone.</span><br>') +
+          esc(s.city || '') + (s.pin ? ' — ' + esc(s.pin) : '') + '</p>' +
+          '<ul class="timeline">' + s.items.map(function (it) {
+            return '<li>☐ ' + esc(it.name) + ' · size ' + esc(it.size) + ' · qty ' + num(it.qty) + '</li>';
+          }).join('') + '</ul>' +
+          '<p class="muted small">Total ' + money(s.total) + ' · AWB: ' +
+          esc(s.awb || 'manual entry — courier not connected') + '</p></article>';
+      }).join('') + '</div>'
+        : emptyBox('Select orders first, then open labels.')) + '</section>';
+  }
+  function ndrOpsHtml(row) {
+    var sh = row.shipment, o = row.order;
+    if (!sh || sh.status !== 'ndr' || !Core.ndrQueue) return '';
+    var q = Core.ndrQueue(state).filter(function (r) { return r.shipment.id === sh.id; })[0];
+    if (!q) return '';
+    return '<div class="ops-ndr"><p class="small"><strong>NDR playbook — ' +
+      esc(label(q.reason || 'no reason')) + '</strong> · attempt ' + q.attempts + '/3' +
+      (q.ageDays != null ? ' · ' + q.ageDays + 'd in NDR' : '') +
+      (q.deadlineDate ? ' · courier deadline ' + fmtDate(q.deadlineDate) +
+        ' (owner window ' + q.windowDays + 'd)'
+        : ' · no owner NDR window set, so no deadline is shown') + '</p>' +
+      '<ul class="ops-evidence">' + q.playbook.map(function (step) {
+        return '<li>' + esc(step) + '</li>'; }).join('') + '</ul>' +
+      (q.log.length ? '<ul class="timeline">' + q.log.map(function (e) {
+        return '<li>' + esc(label(e.outcome)) + ' via ' + esc(label(e.channel)) + ' · ' +
+          fmtDate(e.at) + ' · ' + esc(e.by || '—') +
+          (e.note ? ' — ' + esc(e.note) : '') + '</li>';
+      }).join('') + '</ul>' : '<p class="muted small">No NDR contact logged yet.</p>') +
+      '<p>' + phoneLinks(o, q.customer) + '</p>' + assignControl('shipment', sh, 24) +
+      (isReadOnly() ? '' :
+        '<form class="ops-form" data-ndr-contact-form="' + esc(sh.id) + '">' +
+        '<label>Channel<select name="channel"><option value="call">Call</option>' +
+        '<option value="whatsapp">WhatsApp (manual)</option><option value="in-person">In person</option></select></label>' +
+        '<label>Outcome<select name="outcome">' +
+        [['customer-agreed-reattempt', 'Customer agreed reattempt'],
+         ['address-corrected', 'Address corrected'], ['alternate-number', 'Alternate number'],
+         ['redelivery-date', 'Redelivery date chosen'], ['unreachable', 'Still unreachable'],
+         ['refused', 'Refused']]
+          .map(function (x) { return '<option value="' + x[0] + '">' + x[1] + '</option>'; }).join('') +
+        '</select></label>' +
+        '<label>Note<input name="note" type="text" maxlength="300"></label>' +
+        '<label>Alternate phone<input name="alternatePhone" type="tel" maxlength="15"></label>' +
+        '<label>Redelivery date<input name="redeliveryDate" type="date"></label>' +
+        '<details class="ops-fix"><summary>Corrected address</summary>' +
+        '<label>Address<input name="fixAddress" type="text" maxlength="300"></label>' +
+        '<label>City<input name="fixCity" type="text" maxlength="80"></label>' +
+        '<label>PIN<input name="fixPin" type="text" inputmode="numeric" maxlength="6"></label></details>' +
+        '<label class="ops-check"><input name="reattempt" type="checkbox"> Reattempt now</label>' +
+        '<button type="submit" class="btn btn-primary btn-sm">Log NDR contact</button></form>') +
+      '</div>';
+  }
+  function returnOpsHtml(r) {
+    var pending = r.status === 'pending_inspection';
+    var hold = r.exchangeHold;
+    var info = '';
+    if (r.reasonCode) info += '<p class="muted small">Reason: ' + esc(label(r.reasonCode)) + '</p>';
+    if (r.qc) {
+      info += '<p class="muted small">QC by ' + esc(r.qc.checkedBy || '—') + ' on ' +
+        fmtDate(r.qc.checkedAt) + ': tags ' + (r.qc.tagsPresent ? 'present' : 'missing') +
+        ', worn ' + (r.qc.worn ? 'yes' : 'no') + ', damaged ' + (r.qc.damaged ? 'yes' : 'no') +
+        ', smell ' + (r.qc.smell ? 'yes' : 'no') +
+        ', photo note ' + (r.qc.photoNoteTaken ? 'taken on staff phone' : 'not recorded') +
+        (r.qc.note ? ' — ' + esc(r.qc.note) : '') + '</p>';
+    }
+    if (hold) {
+      info += '<p class="small">Exchange hold: <strong>' + esc(hold.name) + ' size ' +
+        esc(hold.size) + ' × ' + num(hold.qty) + '</strong> · ' + esc(label(hold.status)) +
+        (hold.status === 'held' ? ' · held until ' + fmtDate(hold.expiresAt) : '') +
+        (hold.exchangeOrderId ? ' · exchange order ' + esc(hold.exchangeOrderId) : '') + '</p>';
+    }
+    info += '<p>' + assignControl('return', r, 48) + '</p>';
+    if (isReadOnly()) return info;
+    var first = arr(r.items)[0] || {};
+    var prod = productById(first.productId);
+    var sizeOpts = prod ? arr(prod.sizes).map(function (s) {
+      var v = (s && typeof s === 'object') ? s.size : s;
+      return '<option value="' + esc(v) + '">' + esc(v) + '</option>';
+    }).join('') : '';
+    var forms = '';
+    if (pending) {
+      forms += '<form class="ops-form" data-return-qc-form="' + esc(r.id) + '">' +
+        '<label>Reason<select name="reasonCode">' +
+        [['size-fit', 'Size / fit'], ['fabric', 'Fabric'], ['damage', 'Damage'],
+         ['wrong-item', 'Wrong item'], ['changed-mind', 'Changed mind'], ['other', 'Other']]
+          .map(function (x) {
+            return '<option value="' + x[0] + '"' +
+              (r.reasonCode === x[0] ? ' selected' : '') + '>' + x[1] + '</option>';
+          }).join('') + '</select></label>' +
+        '<label class="ops-check"><input name="tagsPresent" type="checkbox"> Tags present</label>' +
+        '<label class="ops-check"><input name="worn" type="checkbox"> Worn</label>' +
+        '<label class="ops-check"><input name="damaged" type="checkbox"> Damaged</label>' +
+        '<label class="ops-check"><input name="smell" type="checkbox"> Smell</label>' +
+        '<label class="ops-check"><input name="photoNoteTaken" type="checkbox"> Photo taken on staff phone</label>' +
+        '<label>QC note<input name="note" type="text" maxlength="300"></label>' +
+        '<button type="submit" class="btn btn-ghost btn-sm">Save QC</button></form>';
+    }
+    if ((pending || r.status === 'approved') && !(hold && hold.status === 'held') && prod) {
+      forms += '<form class="ops-form" data-exchange-hold-form="' + esc(r.id) + '">' +
+        '<span class="muted small">Hold exchange size of ' + esc(prod.name) + ':</span>' +
+        '<label>Size<select name="size">' + sizeOpts + '</select></label>' +
+        '<button type="submit" class="btn btn-ghost btn-sm">Hold exchange size</button></form>';
+    }
+    if (hold && hold.status === 'held') {
+      forms += '<div class="actions">' +
+        (r.status === 'approved'
+          ? (['owner', 'manager'].indexOf(opsRole()) !== -1
+              ? '<button type="button" class="btn btn-primary btn-sm" data-exchange-convert="' +
+                esc(r.id) + '">Create exchange order from hold</button>'
+              : '<span class="muted small">Exchange order creation is owner/manager only.</span>')
+          : '') +
+        '<button type="button" class="btn btn-ghost btn-sm" data-exchange-release="' +
+        esc(r.id) + '">Release hold</button></div>';
+    }
+    return info + forms;
+  }
+  function myQueueSection() {
+    if (!Core.myQueue) return '';
+    var me = (typeof currentName === 'function') ? currentName() : (currentUser && currentUser.name);
+    var q = null;
+    try { q = Core.myQueue(state, me); } catch (e) { q = null; }
+    var body = '';
+    if (q && q.ok) {
+      var rows = []
+        .concat(q.orders.map(function (o) {
+          return { id: o.id, text: 'Order ' + o.id + ' · ' + label(o.status), record: o, hours: 24, sampleFlag: o.demo };
+        }))
+        .concat(q.shipments.map(function (sh) {
+          return { id: sh.id, text: 'Shipment ' + sh.id + ' · ' + label(sh.status) + ' · order ' + sh.orderId, record: sh, hours: 24, sampleFlag: sh.demo };
+        }))
+        .concat(q.returns.map(function (r) {
+          return { id: r.id, text: 'Return ' + r.id + ' · inspect', record: r, hours: 48, sampleFlag: r.demo };
+        }))
+        .concat(q.tasks.map(function (t) {
+          return { id: t.id, text: 'Task: ' + t.title, record: t, hours: 24, sampleFlag: t.demo };
+        }))
+        .concat(q.leads.map(function (l) {
+          return { id: l.id, text: 'Lead ' + (l.name || l.id) + ' · ' + label(l.status), record: l, hours: 24, sampleFlag: l.demo };
+        }))
+        .concat(q.issues.map(function (i) {
+          return { id: i.id, text: 'Support: ' + i.title, record: i, hours: 24, sampleFlag: i.demo };
+        }));
+      body = '<p class="muted small">' + q.total + ' open item(s) assigned to ' + esc(q.assignee) +
+        ' — orders ' + q.counts.orders + ', shipments ' + q.counts.shipments +
+        ', returns ' + q.counts.returns + ', tasks ' + q.counts.tasks +
+        ', leads ' + q.counts.leads + ', support ' + q.counts.issues + '.</p>' +
+        (rows.length ? '<ul class="timeline">' + rows.slice(0, 12).map(function (r) {
+          return '<li>' + esc(r.text) + (r.sampleFlag ? demoBadge(r.record) : '') +
+            slaChip(r.record, r.hours) + '</li>';
+        }).join('') + '</ul>' : emptyBox('Nothing assigned to you right now.'));
+    } else {
+      var team = activeStaff().map(function (m) {
+        var mq = Core.myQueue(state, m.id);
+        return '<li>' + esc(m.name) + ' (' + esc(label(m.roleKey)) + '): ' +
+          (mq && mq.ok ? mq.total + ' open' : '—') + '</li>';
+      }).join('');
+      var unassigned = arr(state.orders).filter(function (o) {
+        return ['new', 'confirmed', 'packed'].indexOf(o.status) !== -1 &&
+          !o.assignedTo && !o.assignee;
+      }).length;
+      body = '<p class="muted small">Your login name (' + esc(me || '—') +
+        ') is not in the Staff list, so no personal queue can be shown. ' +
+        unassigned + ' open order(s) are unassigned. Assign work from Orders / Shipping / Returns.</p>' +
+        (team ? '<ul class="timeline">' + team + '</ul>' : '');
+    }
+    return '<section class="card ops-section" id="my-queue"><div class="row-head">' +
+      '<h3>My Queue</h3><span class="muted small">Assignment + SLA (date precision unless a time was recorded)</span></div>' +
+      body + '</section>';
+  }
+  function dayCloseSection() {
+    if (!Core.dayCloseSummary) return '';
+    var s, latest = null;
+    try { s = Core.dayCloseSummary(state); latest = Core.latestHandover(state); }
+    catch (e) { return ''; }
+    var canClose = ['owner', 'manager'].indexOf(opsRole()) !== -1;
+    var carry = 'Packed not dispatched: ' + s.packedNotDispatched.length +
+      ' · unconfirmed COD: ' + s.unconfirmedCod.length +
+      ' · NDR pending: ' + s.ndrPending.length +
+      ' · returns uninspected: ' + s.returnsUninspected.length +
+      ' · open tasks due: ' + s.openTasksDue +
+      ' · last export: ' + (s.lastExportAt ? fmtDate(s.lastExportAt) : 'none recorded');
+    return '<section class="card ops-section" id="day-close"><div class="row-head">' +
+      '<h3>Day-close &amp; handover</h3><span class="muted small">' + fmtDate(s.date) +
+      (s.alreadyClosed ? ' · closed' : ' · not closed yet') + '</span></div>' +
+      '<p class="muted small">' + esc(carry) + sampleMixNote(['orders', 'returns']) + '</p>' +
+      (latest ? '<p class="small"><strong>Latest handover (' + fmtDate(latest.date) +
+        ', by ' + esc(latest.closedBy || '—') + '):</strong> ' + esc(latest.handoverNote) +
+        (canClose ? ' · counted ' + money(latest.countedCash) + ' vs system ' +
+          money(latest.expectedCodCash) + ' (variance ' + money(latest.variance) + ')' : '') +
+        '</p>' : '<p class="muted small">No handover recorded yet.</p>') +
+      (canClose && !s.alreadyClosed && !isReadOnly()
+        ? '<p class="small">System COD cash collected today: <strong>' +
+          money(s.codCollectedToday) + '</strong> (' + s.codCollectedCount + ' collection(s)). ' +
+          'Count the cash, then close.</p>' +
+          '<form class="ops-form" data-day-close-form>' +
+          '<label>Counted cash (₹)<input name="countedCash" type="number" min="0" step="1" required></label>' +
+          '<label>Variance reason (if mismatch)<input name="varianceReason" type="text" maxlength="300"></label>' +
+          '<label>Handover note<textarea name="handoverNote" maxlength="1000" required ' +
+          'placeholder="What must the next shift know?"></textarea></label>' +
+          '<button type="submit" class="btn btn-primary btn-sm">Close the day</button></form>'
+        : (canClose ? '' : '<p class="muted small">Cash day-close is owner/manager only (money record).</p>')) +
+      '</section>';
+  }
+
   function orderActions(o) {
     var s = norm(o.status);
     var avail = Core.orderActionAvailability ? Core.orderActionAvailability(state, o) : {};
@@ -1026,7 +1626,6 @@
         /new|confirmed|packed/.test(s)) acts.push(act('capture_prepaid', 'Mark prepaid received'));
     if (s === 'new') acts.push(act('confirm', 'Confirm order'));
     if (s === 'confirmed') acts.push(act('pack', 'Pack order'));
-    if (isCod(o) && !o.codVerified && /new|confirmed|packed/.test(s)) acts.push(act('verify_cod', 'Verify COD'));
     if (s === 'packed') acts.push(act('ship', 'Ship order'));
     if (s === 'shipped') acts.push(act('deliver', 'Mark delivered'));
     if (isCod(o) && s === 'delivered' && !/collected|paid/.test(norm(o.paymentStatus))) acts.push(act('collect_cod', 'Collect COD'));
@@ -1036,8 +1635,17 @@
   }
   function viewOrders() {
     var orders = arr(state.orders);
-    var statuses = ['all'].concat(orders.map(function (o) { return norm(o.status); })
-      .filter(function (s, i, a) { return s && a.indexOf(s) === i; }));
+    var present = orders.map(function (o) { return norm(o.status); })
+      .filter(function (s, i, a) { return s && a.indexOf(s) === i; });
+    var statuses = ['all'].concat(['new', 'confirmed', 'packed', 'shipped', 'delivered', 'cancelled']
+      .filter(function (s) { return present.indexOf(s) !== -1; }))
+      .concat(present.filter(function (s) {
+        return ['new', 'confirmed', 'packed', 'shipped', 'delivered', 'cancelled'].indexOf(s) === -1;
+      }));
+    var statusCount = function (s) {
+      return s === 'all' ? orders.length
+        : orders.filter(function (o) { return norm(o.status) === s; }).length;
+    };
     if (statuses.indexOf(ui.orderFilter) === -1) ui.orderFilter = 'all';
     var shown = orders.filter(function (o) { return ui.orderFilter === 'all' || norm(o.status) === ui.orderFilter; })
       .slice().sort(function (a, b) {
@@ -1058,17 +1666,9 @@
       if (expIdx !== -1 && ui.listPage) ui.listPage.orders = Math.floor(expIdx / PAGE_SIZE) + 1;
     }
     var orderPaged = pageSlice(shown, (ui.listPage && ui.listPage.orders) || 1); if (ui.listPage) ui.listPage.orders = orderPaged.page;
-    var rows = orderPaged.items.map(function (o) {
-      var cust = customerById(o.customerId);
-      var open = ui.expandedOrder === o.id;
-      var html = '<article class="row-card" data-row-id="' + esc(o.id) + '"><div class="row-head"><div>' +
-        '<span class="row-title">' + esc(o.id) + '</span> ' + statusBadge(o.status) + demoBadge(o) + ' ' +
-        badge(label(o.paymentMethod) + ' · ' + label(o.paymentStatus), /exception|unpaid|failed/.test(norm(o.paymentStatus)) ? 'bad' : '') +
-        '<div class="muted small">' + esc(cust ? cust.name : 'Unknown customer') + ' · ' + esc(label(o.channel)) + ' · ' + fmtDate(o.createdAt) + '</div></div>' +
-        '<div><strong>' + money(o.total) + '</strong> ' +
-        '<button type="button" class="btn btn-ghost btn-sm" data-toggle-order="' + esc(o.id) + '" aria-expanded="' + open + '">' + (open ? 'Hide details' : 'View details') + '</button></div></div>';
-      if (open) {
-        html += '<div class="detail"><h3>Items</h3><div class="table-wrap"><table><thead><tr><th>Product</th><th>Size</th><th>Qty</th><th>Unit price</th><th>Line total</th></tr></thead><tbody>' +
+    function orderDetail(o) {
+      var open = true;
+        return '<div class="detail mx-drawer-body"><h3>Items</h3><div class="table-wrap"><table><thead><tr><th>Product</th><th>Size</th><th>Qty</th><th>Unit price</th><th>Line total</th></tr></thead><tbody>' +
           arr(o.items).map(function (it) {
             return '<tr><td>' + esc(it.name || (productById(it.productId) || {}).name || it.productId) + '</td><td>' + esc(it.size) + '</td><td>' + num(it.qty) + '</td><td>' + money(it.unitPrice) + '</td><td>' + money(num(it.qty) * num(it.unitPrice)) + '</td></tr>';
           }).join('') + '</tbody></table></div>' +
@@ -1081,6 +1681,7 @@
           '<div><dt>Payment</dt><dd>' + esc(label(o.paymentMethod)) + ' — ' + esc(label(o.paymentStatus)) + (isCod(o) ? (o.codVerified ? ' · COD verified' : ' · COD not verified') : '') + '</dd></div>' +
           '<div><dt>Channel</dt><dd>' + esc(label(o.channel)) + '</dd></div>' +
           (o.deliveredAt ? '<div><dt>Delivered</dt><dd>' + fmtDate(o.deliveredAt) + '</dd></div>' : '') + '</dl>' +
+          guardHtml(o) +
           '<h3>Timeline</h3>' + (arr(o.timeline).length
             ? '<ul class="timeline">' + arr(o.timeline).map(function (t) {
                 return '<li>' + esc(typeof t === 'string' ? t : (t.event || t.action || t.message || 'Update')) +
@@ -1095,9 +1696,44 @@
               (a[2] ? '<span class="muted small">' + esc(a[2]) + '</span>' : '') + '</span>';
           }).join('') : '<span class="muted small">No actions available for a ' + esc(label(o.status)) + ' order.</span>') +
           '</div></div>';
-      }
-      return html + '</article>';
+    }
+    var orderTableRows = orderPaged.items.map(function (o) {
+      var cust = customerById(o.customerId);
+      var open = ui.expandedOrder === o.id;
+      return '<tr data-row-id="' + esc(o.id) + '"' + (open ? ' class="mx-row-open"' : '') + '>' +
+        '<td data-label="Order"><label class="ops-check"><input type="checkbox" data-ops-select="' + esc(o.id) + '" aria-label="Select order ' + esc(o.id) + '"></label> <span class="row-title">' + esc(o.id) + '</span>' + demoBadge(o) + guardBadge(o) +
+        '<div class="muted small">' + fmtDate(o.createdAt) + '</div></td>' +
+        '<td data-label="Customer">' + esc(cust ? cust.name : 'Unknown customer') +
+        '<div class="muted small">' + esc(label(o.channel)) + '</div></td>' +
+        '<td data-label="Status">' + statusBadge(o.status) + '</td>' +
+        '<td data-label="Payment">' + badge(label(o.paymentMethod) + ' · ' + label(o.paymentStatus),
+          /exception|unpaid|failed/.test(norm(o.paymentStatus)) ? 'bad' : '') + '</td>' +
+        '<td data-label="Total" class="num"><strong>' + money(o.total) + '</strong></td>' +
+        '<td data-label=""><button type="button" class="btn btn-ghost btn-sm" data-toggle-order="' + esc(o.id) +
+        '" aria-expanded="' + open + '">' + (open ? 'Hide details' : 'View details') + '</button></td></tr>';
     }).join('');
+    var rows = orderPaged.items.map(function (o) {
+      var cust = customerById(o.customerId);
+      var open = ui.expandedOrder === o.id;
+      return '<article class="row-card mx-order-card" data-row-id="' + esc(o.id) + '"><div class="row-head"><div>' +
+        '<label class="ops-check"><input type="checkbox" data-ops-select="' + esc(o.id) + '" aria-label="Select order ' + esc(o.id) + '"></label> ' +
+        '<span class="row-title">' + esc(o.id) + '</span> ' + statusBadge(o.status) + demoBadge(o) + guardBadge(o) + ' ' +
+        badge(label(o.paymentMethod) + ' · ' + label(o.paymentStatus), /exception|unpaid|failed/.test(norm(o.paymentStatus)) ? 'bad' : '') +
+        '<div class="muted small">' + esc(cust ? cust.name : 'Unknown customer') + ' · ' + esc(label(o.channel)) + ' · ' + fmtDate(o.createdAt) + '</div></div>' +
+        '<div class="mx-card-side"><strong>' + money(o.total) + '</strong>' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-toggle-order="' + esc(o.id) + '" aria-expanded="' + open + '">' + (open ? 'Hide details' : 'View details') + '</button></div></div></article>';
+    }).join('');
+    var drawerOrder = ui.expandedOrder ? orderById(ui.expandedOrder) : null;
+    var orderDrawer = drawerOrder
+      ? '<div class="mx-drawer-scrim" data-toggle-order="' + esc(drawerOrder.id) + '" aria-hidden="true"></div>' +
+        '<aside class="mx-drawer" role="dialog" aria-label="Order ' + esc(drawerOrder.id) + ' details">' +
+        '<div class="mx-drawer-head"><div><span class="row-title">' + esc(drawerOrder.id) + '</span> ' +
+        statusBadge(drawerOrder.status) + demoBadge(drawerOrder) +
+        '<div class="muted small">' + esc((customerById(drawerOrder.customerId) || {}).name || 'Unknown customer') +
+        ' · ' + money(drawerOrder.total) + '</div></div>' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-toggle-order="' + esc(drawerOrder.id) + '">Close</button></div>' +
+        orderDetail(drawerOrder) + '</aside>'
+      : '';
 
     var channels = Core.channelCounts(state);
     var channelChart = channels.length ? chartCard('Orders by channel',
@@ -1112,6 +1748,7 @@
         return '<tr><td>' + esc(r.channel) + '</td><td class="num">' + r.count + '</td><td class="num">' + money(r.value) + '</td></tr>';
       })) : '';
     return pageHead('Orders', 'Website and store orders.' + sampleMixNote(['orders', 'customers'])) +
+      codDeskSection() + bulkBarHtml('orders') + opsPrintSection() +
       '<details class="card create-order" id="create-order-details"' + (ui.openCreateOrder ? ' open' : '') + '><summary>+ New order</summary>' +
       '<p class="muted small">Quantity is limited to available stock. Prepaid orders start as payment pending — mark the payment received on the order once it is confirmed.</p>' +
       '<form id="create-order" class="form-grid">' +
@@ -1124,11 +1761,18 @@
       '<div><label>Order total</label><p id="co-total" class="co-total">Choose a product to see the total.</p></div>' +
       '<button type="submit" class="btn btn-primary">Create order</button></form></details>' +
       (channelChart ? '<details class="mb"><summary>Channel overview</summary><div class="chart-grid">' + channelChart + '</div></details>' : '') +
-      '<div class="toolbar"><div class="chips" role="group" aria-label="Filter orders by status">' +
+      savedViewsBar('orders') +
+      '<div class="toolbar mx-tabs-bar"><div class="chips mx-tabs" role="group" aria-label="Filter orders by status">' +
       statuses.map(function (s) {
-        return '<button type="button" class="chip' + (ui.orderFilter === s ? ' active' : '') + '" data-order-filter="' + esc(s) + '">' + esc(s === 'all' ? 'All orders' : label(s)) + '</button>';
+        return '<button type="button" class="chip mx-tab' + (ui.orderFilter === s ? ' active' : '') + '" data-order-filter="' + esc(s) + '" aria-pressed="' + (ui.orderFilter === s) + '">' +
+          esc(s === 'all' ? 'All orders' : label(s)) + ' <span class="mx-tab-count">' + statusCount(s) + '</span></button>';
       }).join('') + '</div></div>' +
-      (shown.length ? '<div class="row-list">' + rows + '</div>' + pagerHtml('orders', orderPaged.page, shown.length) : emptyBox('No orders with this status.'));
+      (shown.length
+        ? '<div class="table-wrap card-table mx-orders-table"><table><thead><tr><th>Order</th><th>Customer</th><th>Status</th><th>Payment</th><th class="num">Total</th><th></th></tr></thead><tbody>' +
+          orderTableRows + '</tbody></table></div>' +
+          '<div class="row-list mx-orders-cards">' + rows + '</div>' +
+          pagerHtml('orders', orderPaged.page, shown.length)
+        : emptyBox('No orders with this status.')) + orderDrawer;
   }
   function updateOrderTotal() {
     var el = $('co-total'); if (!el) return;
@@ -1213,6 +1857,14 @@
         if (q && (String(r.p.name) + ' ' + String(r.p.category || '') + ' ' + displayCategory(r.p.category)).toLowerCase().indexOf(q) === -1) return false;
         return true;
       });
+    var invTotals = rows.reduce(function (t, r) {
+      /* Flagged figures need confirmation: never sum them into Available. */
+      if (flagged[r.p.id]) t.flagged += 1; else t.available += r.s.available;
+      t.reserved += r.s.reserved; t.quarantine += r.s.quarantine;
+      if (isLowStock(r.p)) t.low += 1;
+      return t;
+    }, { available: 0, reserved: 0, quarantine: 0, low: 0, flagged: 0 });
+    var invDetail = '';
     var paged = pageSlice(rows, ui.invPage);
     ui.invPage = paged.page;
     var body = paged.items.map(function (r) {
@@ -1222,23 +1874,26 @@
         (flag ? ' ' + badge('Stock needs confirmation', 'warn') : (isLowStock(p) ? ' ' + badge('Out / low stock', 'warn') : '')) + '</td>' +
         '<td data-label="Category">' + esc(displayCategory(p.category)) + '</td>' +
         (flag
-          ? '<td data-label="Available" class="num" title="Recorded figure needs confirmation">—</td><td data-label="Reserved" class="num">' + s.reserved + '</td><td data-label="Quarantine" class="num">' + s.quarantine + '</td><td data-label="On hand" class="num" title="Recorded figure needs confirmation">—</td>'
-          : '<td data-label="Available" class="num">' + s.available + '</td><td data-label="Reserved" class="num">' + s.reserved + '</td><td data-label="Quarantine" class="num">' + s.quarantine + '</td><td data-label="On hand" class="num">' + s.onHand + '</td>') +
+          ? '<td data-label="Available" class="num" title="Recorded figure needs confirmation">—</td><td data-label="Reserved" class="num">' + s.reserved + '</td><td data-label="Damaged / quarantine" class="num">' + s.quarantine + '</td><td data-label="On hand" class="num" title="Recorded figure needs confirmation">—</td>'
+          : '<td data-label="Available" class="num">' + s.available + '</td><td data-label="Reserved" class="num">' + s.reserved + '</td><td data-label="Damaged / quarantine" class="num">' + s.quarantine + '</td><td data-label="On hand" class="num">' + s.onHand + '</td>') +
         '<td data-label="Incoming (PO)" class="num" title="Ordered on purchase orders, not yet received — never counted as available">' +
         incomingForProduct(p.id) + '</td>' +
         '<td data-label=""><button type="button" class="btn btn-ghost btn-sm" data-toggle-inv="' + esc(p.id) + '" aria-expanded="' + open + '">' + (open ? 'Hide' : 'Sizes & ledger') + '</button></td></tr>';
       if (open) {
         var sizes = productSizes(p);
         var ledger = arr(state.ledger).filter(function (e) { return e.productId === p.id; }).slice(-10).reverse();
-        html += '<tr><td colspan="8"><div class="detail flush">' +
+        invDetail = '<section class="card mx-inv-detail"><h3>' + esc(p.name) + '</h3><div class="detail flush">' +
           (flag ? '<p class="note"><strong>Stock needs confirmation.</strong> The recorded figure for this product (' +
             flag.sizes.map(function (x) { return 'size ' + esc(x.size) + ': ' + num(x.available).toLocaleString('en-IN'); }).join(' · ') +
             ') looks incorrect, so it is excluded from stock-health totals until the actual stock is confirmed. The catalogue figure has not been changed.</p>' : '') +
           '<h3>Stock by size</h3>' + (sizes.length
-            ? '<div class="table-wrap"><table><thead><tr><th>Size</th><th>Available</th><th>Reserved</th><th>Quarantine</th><th>On hand</th></tr></thead><tbody>' +
+            ? '<div class="table-wrap mx-size-matrix"><table><thead><tr><th>Size</th><th class="num">Available</th><th class="num">Reserved</th><th class="num">Damaged / quarantine</th><th class="num">On hand</th></tr></thead><tbody>' +
               sizes.map(function (size) {
                 var b = sizeBalances(p, size);
-                return '<tr><td>' + esc(size) + '</td><td>' + b.available + '</td><td>' + b.reserved + '</td><td>' + b.quarantine + '</td><td>' + b.onHand + '</td></tr>';
+                return '<tr><td>' + esc(size) + (b.available <= 2 ? ' ' + badge('Low', 'warn') : '') +
+                  '</td><td class="num' + (b.available <= 2 ? ' mx-low' : '') + '">' + b.available +
+                  '</td><td class="num">' + b.reserved + '</td><td class="num">' + b.quarantine +
+                  '</td><td class="num">' + b.onHand + '</td></tr>';
               }).join('') + '</tbody></table></div>'
             : '<p class="muted">No sizes listed for this product.</p>') +
           '<h3 class="mt">Recent ledger entries</h3>' + (ledger.length
@@ -1254,20 +1909,44 @@
           '<div><label>Quantity</label><input name="qty" type="number" min="1" step="1" value="1" required></div>' +
           '<div><label>Reason (required)</label><input name="note" type="text" required placeholder="Reason for adjustment"></div>' +
           '<button type="submit" class="btn btn-primary">Apply adjustment</button></form>' +
-          '</div></td></tr>';
+          '</div></section>';
       }
       return html;
     }).join('');
-    return pageHead('Inventory', 'Stock balances from the ledger.') +
+    return pageHead('Inventory', 'Stock balances from the ledger.') + savedViewsBar('inventory') +
       '<details class="card mb stock-health"><summary>Stock health &amp; lowest stock <span class="chev" aria-hidden="true">▾</span></summary>' +
       stockHealthChart() + '</details>' +
       '<div class="toolbar"><div class="grow"><label class="sr-only" for="inv-search">Search inventory</label>' +
       '<input id="inv-search" type="search" placeholder="Search product or category…" value="' + esc(ui.invSearch) + '"></div>' +
       '<button type="button" class="chip' + (ui.invLowOnly ? ' active' : '') + '" id="inv-low" aria-pressed="' + ui.invLowOnly + '">Out / low stock only (a size at 2 or less)</button>' +
       '<button type="button" class="chip' + (ui.invConfirmOnly ? ' active' : '') + '" id="inv-confirm" aria-pressed="' + ui.invConfirmOnly + '">Stock to confirm only</button></div>' +
+      '<div class="mx-matrix" role="group" aria-label="Stock totals for shown products">' +
+      [['Available', invTotals.available], ['Reserved', invTotals.reserved],
+       ['Damaged / quarantine', invTotals.quarantine], ['Low-stock products', invTotals.low]]
+        .map(function (c) {
+          return '<div class="mx-matrix-cell"><span class="mx-matrix-num">' + c[1] + '</span>' +
+            '<span class="mx-matrix-label">' + c[0] + '</span></div>';
+        }).join('') +
+      '<p class="muted small mx-matrix-note">Totals across ' + rows.length + ' shown product(s); available excludes reserved and damaged/quarantine stock' +
+      (invTotals.flagged ? ' and ' + invTotals.flagged + ' product(s) whose recorded stock needs confirmation' : '') + '.</p></div>' +
       (rows.length
-        ? '<div class="table-wrap card-table"><table><thead><tr><th>Product</th><th>Category</th><th class="num">Available</th><th class="num">Reserved</th><th class="num">Quarantine</th><th class="num">On hand</th><th class="num">Incoming (PO)</th><th></th></tr></thead><tbody>' + body + '</tbody></table></div>' +
-          pagerHtml('inventory', ui.invPage, rows.length)
+        ? '<div class="table-wrap card-table mx-inv-table"><table><thead><tr><th>Product</th><th>Category</th><th class="num">Available</th><th class="num">Reserved</th><th class="num">Damaged / quarantine</th><th class="num">On hand</th><th class="num">Incoming (PO)</th><th></th></tr></thead><tbody>' + body + '</tbody></table></div>' +
+          '<div class="row-list mx-inv-cards">' + paged.items.map(function (r) {
+            var p = r.p, s = r.s, flag = flagged[p.id];
+            return '<article class="row-card mx-inv-card" data-row-id="' + esc(p.id) + '">' +
+              '<div class="row-head"><div><strong>' + esc(p.name) + '</strong>' +
+              (flag ? ' ' + badge('Stock needs confirmation', 'warn') : (isLowStock(p) ? ' ' + badge('Out / low stock', 'warn') : '')) +
+              '<div class="muted small">' + esc(displayCategory(p.category)) + ' · incoming (PO) ' + incomingForProduct(p.id) + '</div></div>' +
+              '<button type="button" class="btn btn-ghost btn-sm" data-toggle-inv="' + esc(p.id) + '" aria-expanded="' + (ui.expandedInv === p.id) + '">' +
+              (ui.expandedInv === p.id ? 'Hide' : 'Sizes & ledger') + '</button></div>' +
+              '<div class="mx-stock-grid">' +
+              '<div><span class="mx-stock-num">' + (flag ? '—' : s.available) + '</span><span class="mx-stock-label">Available</span></div>' +
+              '<div><span class="mx-stock-num">' + s.reserved + '</span><span class="mx-stock-label">Reserved</span></div>' +
+              '<div><span class="mx-stock-num">' + s.quarantine + '</span><span class="mx-stock-label">Damaged / quarantine</span></div>' +
+              '<div><span class="mx-stock-num">' + (flag ? '—' : s.onHand) + '</span><span class="mx-stock-label">On hand</span></div>' +
+              '</div></article>';
+          }).join('') + '</div>' +
+          pagerHtml('inventory', ui.invPage, rows.length) + invDetail
         : emptyBox('No products match this inventory filter.'));
   }
 
@@ -1332,13 +2011,10 @@
       position.map(function (r) { return '<tr><td>' + esc(r.label) + '</td><td class="num">' + money(r.value) + '</td></tr>'; }));
 
     var compact = [
-      ['Prepaid collected', f.gatewayCollected], ['COD collected', f.codCollected],
-      ['COD pending with courier', f.codPendingCourier],
-      ['Refunds pending (' + (f.refundsPendingCount || 0) + (f.oldestRefundAgeDays ? ', oldest ' + f.oldestRefundAgeDays + 'd' : '') + ')', f.refundsPending],
-      ['Store credit outstanding', f.storeCreditOutstanding], ['Expenses', f.expensesTotal],
       ['Vendor payables (received goods)', f.vendorPayableTotal || 0],
       ['Purchase payments recorded', f.purchasePaymentsTotal || 0],
-      ['COD shortfall recorded', f.codShortfallTotal || 0]
+      ['COD shortfall recorded', f.codShortfallTotal || 0],
+      ['Cash retained', f.cashRetained]
     ];
     var payments = arr(state.payments).slice().reverse();
     var expenses = arr(state.expenses).slice().reverse();
@@ -1346,15 +2022,29 @@
       '<section class="section" id="payment-exceptions"><h3>Payment exceptions (' + exceptions.length + ')</h3>' +
       (exceptions.length ? '<div class="row-list">' + exceptionRows + '</div>'
         : emptyBox('No payment exceptions. Every non-cancelled order payment is settled or awaiting delivery.')) + '</section>' +
-      '<div class="hero-row">' +
-      '<div class="card hero-card"><div class="stat-label">Total collected</div><div class="stat-num">' + money(f.collectedTotal) + '</div>' +
-      '<div class="stat-hint">Gateway ' + money(f.gatewayCollected) + ' + COD ' + money(f.codCollected) + '</div></div>' +
-      '<div class="card hero-card"><div class="stat-label">Contribution (not profit)</div><div class="stat-num">' + money(f.contribution) + '</div>' +
-      '<div class="stat-hint">Collected − expenses − refunds pending − credit outstanding</div></div></div>' +
+      '<div class="mx-fin-grid">' +
+      '<section class="card mx-fin-panel"><h3 class="mx-fin-title">Sales — demand</h3>' +
+      '<div class="stat-label">Gross order value</div><div class="stat-num">' + money(f.grossOrderValue) + '</div>' +
+      '<dl class="mx-fin-rows"><div><dt>Delivered order value</dt><dd>' + money(f.deliveredOrderValue) + '</dd></div></dl>' +
+      '<p class="muted small">Non-cancelled order totals, incl. unpaid COD. Not collected cash, not profit.</p></section>' +
+      '<section class="card mx-fin-panel"><h3 class="mx-fin-title">Collected — cash in</h3>' +
+      '<div class="stat-label">Total collected</div><div class="stat-num">' + money(f.collectedTotal) + '</div>' +
+      '<dl class="mx-fin-rows">' +
+      '<div><dt>Prepaid collected</dt><dd>' + money(f.gatewayCollected) + '</dd></div>' +
+      '<div><dt>COD collected</dt><dd>' + money(f.codCollected) + '</dd></div>' +
+      '<div><dt>COD pending</dt><dd>' + money(f.codPendingCourier) + '</dd></div>' +
+      '<div><dt class="mx-fin-sub">in transit / delivered uncollected</dt><dd>' + money(f.codInTransit || 0) + ' / ' + money(f.codDeliveredUncollected || 0) + '</dd></div>' +
+      '<div><dt>Refunds pending (' + (f.refundsPendingCount || 0) + (f.oldestRefundAgeDays ? ', oldest ' + f.oldestRefundAgeDays + 'd' : '') + ')</dt><dd>' + money(f.refundsPending) + '</dd></div></dl></section>' +
+      '<section class="card mx-fin-panel mx-fin-profit"><h3 class="mx-fin-title">Profit — incomplete</h3>' +
+      '<div class="stat-label">Contribution (not profit)</div><div class="stat-num">' + money(f.contribution) + '</div>' +
+      '<dl class="mx-fin-rows">' +
+      '<div><dt>Expenses recorded</dt><dd>' + money(f.expensesTotal) + '</dd></div>' +
+      '<div><dt>Store credit outstanding</dt><dd>' + money(f.storeCreditOutstanding) + '</dd></div></dl>' +
+      '<p class="muted small">Cash retained (collected − refunds paid/pending) − expenses − store credit issued (outstanding + redeemed).</p>' +
+      honesty + '</section></div>' +
       '<div class="compact-strip">' + compact.map(function (c) {
         return '<div class="card"><div class="stat-label">' + esc(c[0]) + '</div><div class="stat-num small-num">' + money(c[1]) + '</div></div>';
       }).join('') + '</div>' +
-      '<section class="section">' + honesty + '</section>' +
       '<div class="chart-grid">' + collectionChart + positionChart + '</div>' +
       financeCodSection() +
       '<section class="section"><h3>Payments</h3>' + (payments.length
@@ -1389,13 +2079,20 @@
     try { payable = Core.purchaseSummary(state).payableTotal; } catch (e) { payable = 0; }
     return '<section class="section"><h3>COD cash pending (' + cod.length + ' orders, ' + money(total) + ')</h3>' +
       '<p class="muted small">This list adds up to the COD pending figure above (' + money(f.codPendingCourier) +
+      ' = in transit ' + money(f.codInTransit || 0) + ' + delivered, cash not collected ' +
+      money(f.codDeliveredUncollected || 0) +
       '). Vendor payables on sample purchase orders: ' + money(payable) + '.</p>' +
       (cod.length ? '<div class="row-list">' + cod.map(function (r) {
         var cust = customerById(r.order.customerId);
+        var bucket = r.bucket === 'delivered-uncollected'
+          ? 'Delivered — cash not collected' : 'In transit with courier';
+        var shipmentText = r.shipment
+          ? 'shipment ' + esc(r.shipment.status) + (r.shipment.awb ? ' · ' + esc(r.shipment.awb) : '')
+          : 'no shipment record';
         return '<article class="row-card"><div class="row-head"><div>' +
           '<span class="row-title">' + esc(r.order.id) + '</span> ' + statusBadge(r.order.status) + demoBadge(r.order) +
-          '<div class="muted small">' + esc(cust ? cust.name : '') + ' · shipment ' +
-          esc(r.shipment.status) + (r.shipment.awb ? ' · ' + esc(r.shipment.awb) : '') + '</div></div>' +
+          '<div class="muted small">' + esc(cust ? cust.name : '') + ' · ' + bucket + ' · ' +
+          shipmentText + '</div></div>' +
           '<div><strong>' + money(r.amount) + '</strong> ' +
           '<button type="button" class="btn btn-ghost btn-sm" data-go-module="shipping">Open Shipping</button></div></div></article>';
       }).join('') + '</div>' : emptyBox('No COD cash pending.')) + '</section>';
@@ -1424,6 +2121,7 @@
         (arr(r.items).length ? '<ul class="timeline">' + arr(r.items).map(function (it) {
           return '<li>' + esc(it.name || (productById(it.productId) || {}).name || it.productId) + ' · size ' + esc(it.size) + ' · qty ' + num(it.qty) + '</li>';
         }).join('') + '</ul>' : '') +
+        returnOpsHtml(r) +
         (pending ? '<div class="actions">' +
           '<button type="button" class="btn btn-primary btn-sm" data-inspect="approve" data-disposition="restock" data-return-id="' + esc(r.id) + '">Approve &amp; restock</button>' +
           '<button type="button" class="btn btn-gold btn-sm" data-inspect="approve" data-disposition="quarantine" data-return-id="' + esc(r.id) + '">Approve, don’t restock (damaged)</button>' +
@@ -1440,6 +2138,7 @@
         '" data-return-filter="' + f[0] + '">' + esc(f[1]) + '</button>';
     }).join('');
     return pageHead('Returns & Exchange', exchangeDays + '-day exchange · store credit on approval.' + sampleMixNote(['returns', 'credits'])) +
+      savedViewsBar('returns') +
       '<div class="toolbar"><div class="chips" role="group" aria-label="Filter returns">' + filterChips + '</div>' +
       '<span class="muted small">Pending ≤2 days: ' + (pendingList.length - overdueList.length) +
       ' · Overdue &gt;2 days: ' + overdueList.length + '</span></div>' +
@@ -1496,17 +2195,29 @@
     var shown = customers.filter(function (c) {
       return filter === 'all' || (segByCustomer[c.id] || []).indexOf(filter) !== -1;
     });
-    var segmentCards = '<div class="grid grid-cards segment-grid">' + segments.map(function (s) {
+    var segmentCards = '<div class="grid grid-cards segment-grid mx-seg">' + segments.map(function (s) {
       return '<button type="button" class="card' + (filter === s.key ? ' card-active' : '') +
-        '" data-segment-filter="' + esc(s.key) + '" title="' + esc(s.label + ': ' + s.rule) + '">' +
+        '" data-segment-filter="' + esc(s.key) + '" aria-pressed="' + (filter === s.key) + '" title="' + esc(s.label + ': ' + s.rule + ' · Collected ' + money(s.collectedRevenue)) + '">' +
         '<div class="stat-label">' + esc(s.label) + '</div><div class="stat-num">' + s.count + '</div>' +
         '<div class="stat-hint">' + esc(s.rule) + '<br>Collected ' + money(s.collectedRevenue) + '</div></button>';
     }).join('') + '</div>' +
       '<p class="muted small segment-note">Segments computed live. ' +
       consent.marketing + ' of ' + consent.customers + ' have marketing consent; ' +
       consent.withdrawn + ' withdrew it.</p>';
+    var custCards = shown.length ? '<div class="row-list mx-cust-cards">' + shown.map(function (c) {
+      var sum = Core.customerSummary(state, c.id);
+      return '<article class="row-card mx-cust-card" data-row-id="' + esc(c.id) + '">' +
+        '<div class="row-head"><div><strong>' + esc(c.name) + '</strong>' + demoBadge(c) +
+        '<div class="muted small">' + esc(c.phone || '—') + ' · ' + esc(c.city || '—') + '</div></div>' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-customer="' + esc(c.id) + '">View 360</button></div>' +
+        '<div class="mx-stock-grid">' +
+        '<div><span class="mx-stock-num">' + customerOrders(c.id).length + '</span><span class="mx-stock-label">Orders</span></div>' +
+        '<div><span class="mx-stock-num">' + money(sum.netSpent) + '</span><span class="mx-stock-label">Net paid</span></div>' +
+        '<div><span class="mx-stock-num">' + money(sum.creditOutstanding) + '</span><span class="mx-stock-label">Credit balance</span></div>' +
+        '</div></article>';
+    }).join('') + '</div>' : '';
     var list = shown.length
-      ? '<div class="table-wrap card-table"><table><thead><tr><th>Customer</th><th>Phone</th><th>City</th><th>Segments</th><th class="num">Orders</th><th class="num">Net paid</th><th class="num">Credit balance</th><th></th></tr></thead><tbody>' +
+      ? '<div class="table-wrap card-table mx-cust-table"><table><thead><tr><th>Customer</th><th>Phone</th><th>City</th><th>Segments</th><th class="num">Orders</th><th class="num">Net paid</th><th class="num">Credit balance</th><th></th></tr></thead><tbody>' +
         shown.map(function (c) {
           var sum = Core.customerSummary(state, c.id);
           var segs = (segByCustomer[c.id] || []).map(function (k) {
@@ -1535,7 +2246,7 @@
         var def = segments.filter(function (s) { return s.key === k; })[0];
         return badge(def ? def.label : label(k), 'ok');
       }).join(' ');
-      detail = '<section class="section card" id="customer-360"><div class="row-head"><h3>' +
+      detail = '<section class="section card mx-profile" id="customer-360"><div class="row-head"><h3>' +
         esc(cust.name) + ' — Customer 360' + demoBadge(cust) + '</h3>' +
         '<button type="button" class="btn btn-ghost btn-sm" id="close-customer">Close</button></div>' +
         (segBadges ? '<p>' + segBadges + '</p>' : '') +
@@ -1588,7 +2299,9 @@
         '</section>';
     }
     return pageHead('Customers', 'Every customer, full history.' + sampleMixNote(['customers', 'orders'])) +
-      segmentCards + list + detail;
+      segmentCards +
+      '<div class="mx-crm-layout' + (detail ? ' mx-crm-open' : '') + '">' +
+      '<div class="mx-crm-list">' + list + custCards + '</div>' + detail + '</div>';
   }
 
   /* ---------- Inbox ---------- */
@@ -1697,7 +2410,7 @@
       sampleNote('Live website events + sample history. GA4 not connected.', ['events'], 'Live website events. GA4 not connected.') +
       '<div class="toolbar">' + filterChips('data-intel-days',
         [['7', 'Last 7 days'], ['28', 'Last 28 days']], String(days)) +
-      '<span class="muted small">Period ending ' + fmtDate(state.today) + ' · purchases reconcile to website orders in the period</span></div>' +
+      '<span class="muted small">Period ending ' + fmtDate(state.today) + ' · purchases reconcile to website orders in the period · order value is gross (incl. unpaid COD), not collected cash</span></div>' +
       '<div class="grid grid-cards">' +
       statCard('Sessions', summary.sessions, deltaText(summary.deltas.sessions)) +
       statCard('Product views', summary.productViews, deltaText(summary.deltas.productViews)) +
@@ -1727,7 +2440,7 @@
         })) +
       '</div>' +
       '<section class="section"><h3>Top viewed products</h3>' +
-      simpleTable(['Product', 'Category', '#Views', '#View sessions', '#Add to cart', '#View to cart', '#Purchases', '#Revenue'],
+      simpleTable(['Product', 'Category', '#Views', '#View sessions', '#Add to cart', '#View to cart', '#Purchases', '#Order value'],
         top.map(function (r) {
           return '<tr><td><strong>' + esc(r.name) + '</strong><div class="muted small">' + money(r.price) + '</div></td>' +
             '<td>' + esc(displayCategory(r.category)) + '</td><td class="num">' + r.views + '</td><td class="num">' + r.viewSessions +
@@ -1749,7 +2462,7 @@
         return label(d.device) + ' ' + d.conversionPct + '%';
       }).join(' · ') + '</p></section></div>' +
       '<section class="section"><h3>Traffic sources and conversion</h3>' +
-      simpleTable(['Source', '#Sessions', '#Product views', '#WhatsApp clicks', '#Purchases', '#Conversion', '#Revenue'],
+      simpleTable(['Source', '#Sessions', '#Product views', '#WhatsApp clicks', '#Purchases', '#Conversion', '#Order value'],
         sources.map(function (r) {
           return '<tr><td><strong>' + esc(label(r.source)) + '</strong> <span class="muted small">' + esc(r.medium) + '</span></td>' +
             '<td class="num">' + r.sessionCount + '</td><td class="num">' + r.views + '</td>' +
@@ -1881,10 +2594,11 @@
       }).join('') + '</select></div>' +
       '<div><label for="lead-message">What did they ask?</label><input id="lead-message" placeholder="Enquiry summary"></div>' +
       '<button type="submit" class="btn btn-primary">Add lead</button></form></details>' +
+      savedViewsBar('leads') +
       '<div class="toolbar">' + filterChips('data-lead-filter', options, filter) + '</div>' +
       (leads.length ? '<div class="row-list">' + rows + '</div>' + pagerHtml('leads', leadPaged.page, leads.length, 10) : emptyBox('No leads in this stage.')) +
       '<section class="section"><h3>Leads by source</h3>' +
-      simpleTable(['Source', '#Leads', '#Contacted', '#Converted', '#Orders', '#Revenue', '#Median first response'],
+      simpleTable(['Source', '#Leads', '#Contacted', '#Converted', '#Orders', '#Order value', '#Median first response'],
         sources.map(function (r) {
           return '<tr><td><strong>' + esc(label(r.source)) + '</strong></td><td class="num">' + r.leads +
             '</td><td class="num">' + r.contactedPct + '%</td><td class="num">' + r.converted +
@@ -1892,7 +2606,7 @@
             money(r.revenue) + '</td><td class="num">' +
             (r.medianFirstResponseDays == null ? '—' : r.medianFirstResponseDays + ' day(s)') + '</td></tr>';
         })) +
-      '<p class="muted small">Revenue counts only converted leads linked to an order, so source revenue reconciles to those orders.</p></section>' ;
+      '<p class="muted small">Order value counts only converted leads linked to an order (gross, incl. unpaid COD), so source order value reconciles to those orders.</p></section>' ;
   }
 
   /* ---------- Socials ---------- */
@@ -1945,7 +2659,7 @@
         (post.metrics ? '<p class="small">Reach ' + post.metrics.reach.toLocaleString('en-IN') +
           ' · views ' + post.metrics.views.toLocaleString('en-IN') + ' · saves ' + post.metrics.saves +
           ' · link clicks ' + post.metrics.linkClicks +
-          '<br>Attributed: ' + attr.leads + ' lead(s), ' + attr.orders + ' order(s), ' + money(attr.revenue) + '</p>' : '') +
+          '<br>Attributed: ' + attr.leads + ' lead(s), ' + attr.orders + ' order(s), ' + money(attr.revenue) + ' order value</p>' : '') +
         postActions(post) + '</article>';
     }).join('');
     return pageHead('Socials', 'Content calendar and approvals.') +
@@ -1969,7 +2683,7 @@
       '<div class="toolbar">' + filterChips('data-post-filter', options, filter) + '</div>' +
       (posts.length ? '<div class="row-list">' + rows + '</div>' + pagerHtml('socials', postPaged.page, posts.length, 10) : emptyBox('No content in this stage.')) +
       '<section class="section"><h3>Published performance</h3>' +
-      simpleTable(['Content', 'Format', '#Reach', '#Engagement', '#Saves rate', '#Link clicks', '#Leads', '#Revenue'],
+      simpleTable(['Content', 'Format', '#Reach', '#Engagement', '#Saves rate', '#Link clicks', '#Leads', '#Order value'],
         performance.rows.map(function (r) {
           return '<tr><td><strong>' + esc(r.caption) + '</strong>' + (r.metricsSource === 'sample' || r.demo ? ' ' + badge('Sample', 'sample') : '') + '<div class="muted small">' +
             fmtDate(r.publishedDate) + ' · ' + esc(label(r.platform)) + '</div></td><td>' + esc(label(r.format)) +
@@ -1978,7 +2692,7 @@
             r.metrics.linkClicks + '</td><td class="num">' + r.leads + '</td><td class="num">' +
             money(r.revenue) + '</td></tr>';
         }), 'No published content yet.') +
-      '<p class="muted small">Leads and revenue are attributed when an enquiry carries this content item as its source, so they reconcile to the Leads list.</p></section>';
+      '<p class="muted small">Leads and order value (gross, incl. unpaid COD) are attributed when an enquiry carries this content item as its source, so they reconcile to the Leads list.</p></section>';
   }
 
   /* ---------- Automations ---------- */
@@ -2222,7 +2936,7 @@
             ' would-send' +
             (c.results.leadsCreated != null ? ' · ' + c.results.leadsCreated + ' lead(s) created' : '') +
             (c.results.ordersAttributed != null ? ' · ' + c.results.ordersAttributed + ' order(s), ' +
-              money(c.results.revenueAttributed || 0) + ' attributed' : '') +
+              money(c.results.revenueAttributed || 0) + ' order value attributed' : '') +
             '<br><span class="muted">' + esc(c.results.note || '') + '</span></p>' : '') +
           campaignActions(c) + '</article>';
       }).join('') + '</div>' : emptyBox('No campaigns yet.')) + '</section>';
@@ -2281,6 +2995,7 @@
         return '<option value="' + c + '">' + label(c) + '</option>';
       }).join('') + '</select></div>' +
       '<button type="submit" class="btn btn-primary">Create issue</button></form></details>' +
+      savedViewsBar('support') +
       '<div class="toolbar">' + filterChips('data-issue-filter',
         [['open', 'Open (' + summary.open + ')'], ['breached', 'Past target (' + summary.breached + ')'],
          ['resolved', 'Resolved'], ['all', 'All (' + summary.total + ')']], filter) + '</div>' +
@@ -2357,6 +3072,7 @@
       '<div><label for="task-title">Task</label><input id="task-title" required placeholder="e.g. Pack confirmed orders"></div>' +
       '<div><label for="task-due">Due date</label><input id="task-due" type="date"></div>' +
       '<button type="submit" class="btn btn-primary">Add task</button></form>' +
+      savedViewsBar('tasks') +
       '<div class="toolbar">' + filterChips('data-task-filter', [['all', 'All tasks (' + allTasks.length + ')'], ['open', 'Open (' + allTasks.filter(function (t) { return !taskDone(t); }).length + ')'], ['done', 'Done (' + allTasks.filter(function (t) { return taskDone(t); }).length + ')']], ui.taskFilter || 'all') + '</div>' +
       (tasks.length ? '<div class="row-list">' + tasks.map(function (t) {
         var done = taskDone(t);
@@ -2523,6 +3239,7 @@
       '<div><label for="set-email">Support email</label><input id="set-email" type="email" value="' + esc(s.email || '') + '" placeholder="Not set">' +
       '<p class="muted small">Add the verified support email once confirmed.</p></div>' +
       '</div><div class="actions"><button type="submit" class="btn btn-primary">Save settings</button></div></form>' +
+      festivalSettingsHtml() +
       '<section class="section card"><h3>Policies summary</h3><ul class="timeline">' +
       '<li><strong>Exchange:</strong> ' + esc(s.exchangeDays != null ? s.exchangeDays : 7) + '-day exchange window from delivery.</li>' +
       '<li><strong>Store credit:</strong> approved returns issue store credit, not a cash refund. Validity to be confirmed by owner.</li>' +
@@ -2552,8 +3269,8 @@
     if (sh.status === 'to-pack') acts.push(blockedBtn('pack', 'Pack order', 'pack'));
     if (sh.status === 'packed') {
       if (isCod(o) && !o.codVerified) {
-        acts.push('<button type="button" class="btn btn-sm btn-primary" data-order-action="verify_cod" data-order-id="' +
-          esc(o.id) + '">Verify COD first</button>');
+        acts.push('<button type="button" class="btn btn-sm btn-primary" data-go-cod-desk="' +
+          esc(o.id) + '">Confirm COD in desk first</button>');
       }
       acts.push(blockedBtn('dispatch', 'Mark dispatched (demo — no courier connected)', 'ship'));
     }
@@ -2602,6 +3319,7 @@
         return esc(it.name || it.productId) + ' (' + esc(it.size) + ' × ' + num(it.qty) + ')';
       }).join(', ');
       return '<article class="row-card"><div class="row-head"><div>' +
+        '<label class="ops-check"><input type="checkbox" data-ops-select="' + esc(o.id) + '" aria-label="Select order ' + esc(o.id) + '"></label> ' +
         '<span class="row-title">' + esc(o.id) + '</span> ' + statusBadge(sh ? sh.status : o.status) + demoBadge(o.demo ? o : sh) + ' ' +
         badge(label(o.paymentMethod) + ' · ' + label(o.paymentStatus)) +
         '<div class="muted small">' + esc(cust ? cust.name : 'Unknown customer') +
@@ -2611,7 +3329,9 @@
         '</div><div class="small">' + items + '</div></div>' +
         '<div><strong>' + money(tab === 'cod' ? row.amount : o.total) + '</strong> ' +
         '<button type="button" class="btn btn-ghost btn-sm" data-open-order="' + esc(o.id) + '">Open order</button></div></div>' +
-        shipmentActions(row) + '</article>';
+        shipmentActions(row) + ndrOpsHtml(row) +
+        (sh && sh.status !== 'ndr' ? '<p>' + assignControl('shipment', sh, 24) + '</p>' : '') +
+        '</article>';
     }).join('');
     return pageHead('Shipping', 'Packing, delivery and COD cash.') +
       sampleNote('Courier not connected. Includes sample orders.', ['orders', 'shipments'], 'Courier not connected.') +
@@ -2622,8 +3342,10 @@
       statCard('COD cash pending', money(summary.codPendingAmount),
         summary.codPendingCount + ' orders — equals Finance COD pending ' + money(fin.codPendingCourier)) +
       '</div>' +
+      savedViewsBar('shipping') +
       '<div class="toolbar">' + filterChips('data-ship-tab',
         tabs.map(function (t) { return [t[0], t[1] + ' (' + summary.tabs[t[0]] + ')']; }), tab) + '</div>' +
+      bulkBarHtml('shipping') + opsPrintSection() +
       (tab === 'cod'
         ? '<p class="note mb">This list reconciles to Finance: the orders below add up to ' +
           money(summary.codPendingAmount) + ', the same COD pending figure shown in Finance (' +
@@ -3080,7 +3802,8 @@
       '<label class="sr-only" for="copilot-input">Ask Copilot</label>' +
       '<input id="copilot-input" type="text" maxlength="300" autocomplete="off" ' +
       'placeholder="e.g. Is hafte revenue kitna hua?">' +
-      '<button type="submit" class="btn btn-primary" id="copilot-send">Ask</button></form></div>';
+      '<button type="submit" class="btn btn-primary" id="copilot-send">Ask</button></form></div>' +
+      copilotDraftsHtml();
   }
   function askCopilot(question) {
     var q = String(question || '').trim();
@@ -3094,10 +3817,11 @@
         ui.copilotLog.push({ who: 'bot', text: d.answer, source: d.source,
           period: d.period, evidence: d.evidence });
       } else {
-        /* Offline fallback: same deterministic engine locally. */
-        var local = Core.copilotAnswer(state, q, currentUser ? currentUser.role : 'viewer');
-        ui.copilotLog.push({ who: 'bot', text: local.answer, source: local.source + ' (offline)',
-          period: local.period, evidence: local.evidence });
+        ui.copilotLog.push({ who: 'bot',
+          text: res.status === 401 ? 'Session expired. Please sign in again.'
+            : res.status === 429 ? 'Too many questions. Please wait and try again.'
+            : 'Copilot could not answer right now. Please try again.',
+          source: 'Server', period: '—', evidence: [] });
       }
       render();
       var logEl = $('copilot-log');
@@ -3111,6 +3835,98 @@
   }
 
   function bindView() {
+    /* Lane 2: evidence links, notifications, saved views, drafts, festival */
+    all('[data-evidence-module]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var mod = btn.getAttribute('data-evidence-module');
+        var ref = btn.getAttribute('data-evidence-ref');
+        ui.highlightId = ref;
+        go(mod, function () {
+          if (mod === 'orders') { ui.orderFilter = 'all'; ui.expandedOrder = ref; }
+          if (mod === 'returns') ui.returnFilter = 'all';
+          if (mod === 'leads') ui.leadFilter = 'all';
+          if (mod === 'tasks') ui.taskFilter = 'all';
+        });
+      });
+    });
+    all('[data-notif-read]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        callCore(function () {
+          return Core.markNotificationsRead(state, currentName(),
+            [btn.getAttribute('data-notif-read')]);
+        }, 'Notification marked read.');
+      });
+    });
+    all('[data-notif-read-all]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var nc = Core.notificationCentre(state,
+          { roleKey: currentRole(), userName: currentName() });
+        var ids = nc.items.filter(function (n) { return !n.read; })
+          .map(function (n) { return n.id; });
+        if (ids.length) callCore(function () {
+          return Core.markNotificationsRead(state, currentName(), ids);
+        }, 'All notifications marked read.');
+      });
+    });
+    all('[data-saved-view]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var view = arr(state.settings && state.settings.savedViews)
+          .filter(function (v) { return v.id === btn.getAttribute('data-saved-view'); })[0];
+        if (!view) { toast('Saved view not found.', true); return; }
+        applySavedFilters(view.module, view.filters);
+        render();
+      });
+    });
+    all('[data-saved-view-del]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        callCore(function () {
+          return Core.deleteSavedView(state, btn.getAttribute('data-saved-view-del'),
+            currentName(), currentRole());
+        }, 'Saved view deleted.');
+      });
+    });
+    all('[data-saved-view-form]').forEach(function (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var module = form.getAttribute('data-saved-view-form');
+        var input = form.querySelector('input[name="name"]');
+        callCore(function () {
+          return Core.saveSavedView(state, { name: input ? input.value : '',
+            module: module, filters: currentFilters(module), createdBy: currentName() });
+        }, 'Saved view saved.');
+      });
+    });
+    all('[data-draft-generate]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        callCore(function () {
+          return Core.generateCopilotDrafts(state, { createdBy: currentName() });
+        }, 'Action drafts generated from records. Owner approval required.');
+      });
+    });
+    all('[data-draft-decide]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var decision = btn.getAttribute('data-draft-decide');
+        callCore(function () {
+          return Core.decideCopilotDraft(state, btn.getAttribute('data-draft-id'),
+            decision, currentName(), currentRole());
+        }, decision === 'approved'
+          ? 'Draft approved. Decision recorded — nothing was executed automatically.'
+          : 'Draft rejected.');
+      });
+    });
+    var festivalForm = $('festival-form');
+    if (festivalForm) festivalForm.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      callCore(function () {
+        return Core.updateFestival(state, {
+          enabled: $('fest-enabled').value === 'on',
+          name: $('fest-name').value,
+          startsDate: $('fest-starts').value || null,
+          cutoffDate: $('fest-cutoff').value || null,
+          capacityOrders: $('fest-capacity').value === '' ? null : Number($('fest-capacity').value)
+        });
+      }, 'Festival mode saved.');
+    });
     all('[data-pager]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var kind = btn.getAttribute('data-pager'), page = num(btn.getAttribute('data-page'));
@@ -3189,6 +4005,182 @@
         var sel = $('co-customer'); if (sel) sel.focus({ preventScroll: true });
       }, 30);
     }
+
+    /* Lane 1 operations bindings */
+    function selectedOrderIds() {
+      var seen = {}, ids = [];
+      all('[data-ops-select]:checked').forEach(function (box) {
+        var id = box.getAttribute('data-ops-select');
+        if (!seen[id]) { seen[id] = true; ids.push(id); }
+      });
+      return ids;
+    }
+    function bulkResultText(result) {
+      if (!result || !result.results) return '';
+      var blocked = result.results.filter(function (r) { return !r.ok; });
+      return result.done + ' done, ' + result.blocked + ' blocked' +
+        (blocked.length ? ': ' + blocked.map(function (r) {
+          return r.id + ' — ' + r.error; }).join('; ') : '') + '.';
+    }
+    all('[data-bulk-action]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var ids = selectedOrderIds();
+        if (!ids.length) { toast('Select at least one order first.', true); return; }
+        var action = btn.getAttribute('data-bulk-action');
+        var result = null;
+        var ok = callCore(function () {
+          result = Core.bulkOrderAction(state, ids, action, { nowIso: new Date().toISOString() });
+          return result;
+        }, 'Bulk ' + action + ': ' + bulkResultText(result));
+        if (ok && result && result.blocked) toast(bulkResultText(result), true);
+      });
+    });
+    all('[data-bulk-assign]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var ids = selectedOrderIds();
+        var sel = document.querySelector('[data-bulk-assign-select]');
+        if (!ids.length) { toast('Select at least one order first.', true); return; }
+        if (!sel || !sel.value) { toast('Choose who to assign to.', true); return; }
+        var result = null;
+        callCore(function () {
+          result = Core.bulkAssignWork(state, 'order', ids, sel.value,
+            { nowIso: new Date().toISOString() });
+          return result;
+        }, 'Bulk assign: ' + bulkResultText(result));
+      });
+    });
+    all('[data-ops-print]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var ids = selectedOrderIds();
+        if (!ids.length) {
+          ids = arr(state.orders).filter(function (o) {
+            return o.status === 'confirmed' || o.status === 'packed';
+          }).map(function (o) { return o.id; });
+        }
+        if (!ids.length) { toast('No confirmed/packed orders to print.', true); return; }
+        ui.opsPrintMode = btn.getAttribute('data-ops-print');
+        ui.opsPrintIds = ids;
+        render();
+        var el = $('ops-print');
+        if (el) el.scrollIntoView({ block: 'start' });
+      });
+    });
+    all('[data-ops-print-close]').forEach(function (btn) {
+      btn.addEventListener('click', function () { ui.opsPrintMode = null; ui.opsPrintIds = []; render(); });
+    });
+    all('[data-ops-do-print]').forEach(function (btn) {
+      btn.addEventListener('click', function () { window.print(); });
+    });
+    all('[data-assign-btn]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var parts = btn.getAttribute('data-assign-btn').split(':');
+        var sel = document.querySelector('[data-assign-select="' + parts[0] + ':' + parts[1] + '"]');
+        callCore(function () {
+          return Core.assignWork(state, parts[0], parts[1], sel ? sel.value : null,
+            { nowIso: new Date().toISOString() });
+        }, parts[1] + ' assignment saved.');
+      });
+    });
+    all('[data-cod-attempt-form]').forEach(function (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var id = form.getAttribute('data-cod-attempt-form');
+        var outcome = form.elements.outcome.value;
+        if (outcome === 'cancelled-by-customer' &&
+            !window.confirm('Customer cancelled ' + id + '? Reserved stock will be released.')) return;
+        callCore(function () {
+          return Core.logCodAttempt(state, id, {
+            channel: form.elements.channel.value, outcome: outcome,
+            note: form.elements.note.value.trim(),
+            nextRetryAt: form.elements.nextRetryAt.value || null,
+            actorRole: opsRole(), nowIso: new Date().toISOString(),
+            addressFix: { address: form.elements.fixAddress.value.trim(),
+              city: form.elements.fixCity.value.trim(), pin: form.elements.fixPin.value.trim() }
+          });
+        }, 'COD attempt logged for ' + id + ' (' + label(outcome) + ').');
+      });
+    });
+    all('[data-ndr-contact-form]').forEach(function (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var id = form.getAttribute('data-ndr-contact-form');
+        callCore(function () {
+          return Core.logNdrContact(state, id, {
+            channel: form.elements.channel.value, outcome: form.elements.outcome.value,
+            note: form.elements.note.value.trim(),
+            alternatePhone: form.elements.alternatePhone.value.trim(),
+            redeliveryDate: form.elements.redeliveryDate.value || null,
+            reattempt: !!form.elements.reattempt.checked,
+            nowIso: new Date().toISOString(),
+            addressFix: { address: form.elements.fixAddress.value.trim(),
+              city: form.elements.fixCity.value.trim(), pin: form.elements.fixPin.value.trim() }
+          });
+        }, 'NDR contact logged for ' + id + '.');
+      });
+    });
+    all('[data-return-qc-form]').forEach(function (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var id = form.getAttribute('data-return-qc-form');
+        callCore(function () {
+          return Core.recordReturnQc(state, id, {
+            reasonCode: form.elements.reasonCode.value,
+            nowIso: new Date().toISOString(),
+            qc: { tagsPresent: !!form.elements.tagsPresent.checked,
+              worn: !!form.elements.worn.checked, damaged: !!form.elements.damaged.checked,
+              smell: !!form.elements.smell.checked,
+              photoNoteTaken: !!form.elements.photoNoteTaken.checked,
+              note: form.elements.note.value.trim() }
+          });
+        }, 'QC saved for ' + id + '.');
+      });
+    });
+    all('[data-exchange-hold-form]').forEach(function (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        var id = form.getAttribute('data-exchange-hold-form');
+        callCore(function () {
+          return Core.holdExchangeSize(state, id, { size: form.elements.size.value,
+            nowIso: new Date().toISOString() });
+        }, 'Exchange size held for ' + id + '.');
+      });
+    });
+    all('[data-exchange-release]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var id = btn.getAttribute('data-exchange-release');
+        callCore(function () { return Core.releaseExchangeHold(state, id, 'released by staff'); },
+          'Exchange hold released for ' + id + '.');
+      });
+    });
+    all('[data-exchange-convert]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var id = btn.getAttribute('data-exchange-convert');
+        var result = null;
+        var ok = callCore(function () {
+          result = Core.convertExchangeHold(state, id, { nowIso: new Date().toISOString() });
+          return result;
+        }, 'Exchange order created from ' + id + '. Redeem the return store credit against it in Returns.');
+        if (ok && result && result.order) toast('Exchange order ' + result.order.id + ' created (confirmed, COD due ' + money(result.order.total) + ' before credit).');
+      });
+    });
+    all('[data-day-close-form]').forEach(function (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        callCore(function () {
+          return Core.closeDay(state, {
+            countedCash: Number(form.elements.countedCash.value),
+            varianceReason: form.elements.varianceReason.value.trim(),
+            handoverNote: form.elements.handoverNote.value.trim(),
+            nowIso: new Date().toISOString() });
+        }, 'Day closed. Handover saved for the next shift.');
+      });
+    });
+    all('[data-go-cod-desk]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        ui.highlightSelector = '#cod-desk';
+        go('orders');
+      });
+    });
 
     /* Orders */
     all('[data-order-filter]').forEach(function (btn) {
@@ -4304,6 +5296,8 @@
       ui.previewRole = null;
       initAuth();
     }
+    var bellBtn = $('bell-btn');
+    if (bellBtn) bellBtn.addEventListener('click', function () { go('notifications'); });
     $('signout').addEventListener('click', function () {
       if (syncDirty && !window.confirm('Some changes have not been saved to the server yet. Sign out anyway?')) return;
       api('/api/auth/logout', { method: 'POST', auth: true })

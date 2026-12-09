@@ -1,0 +1,43 @@
+# Vaanijyam API Worker — prepared wrangler config (2026-12-10, Lane 3).
+#
+# PRIMARY DEPLOY ROUTE is deploy_backend.py (coordinator-run): it injects
+# copy/admin/core.js into worker.js at the /*__CORE_JS__*/ marker, resolves
+# the D1 database id, preserves Turnstile vars/secrets, and sets + verifies
+# the cron trigger via the Cloudflare API.
+#
+# DO NOT `wrangler deploy` worker.js directly: without core injection
+# AdminCore is undefined and the worker will fail. This file exists so the
+# intended bindings/triggers are version-controlled and reviewable, and so
+# a future wrangler route only needs a pre-bundled entry + the real
+# database_id below. No secrets belong in this file, ever.
+
+name = "vaanijyam-api"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true
+
+# Hourly trigger for scheduled(): expires unverified COD reservations
+# (48h TTL) every run; takes a snapshot only when the newest snapshot is
+# >24h old, so snapshots are daily. Cron is UTC; the 24h gate in code
+# makes the exact hour irrelevant. deploy_backend.py sets this same
+# trigger via PUT /accounts/{id}/workers/scripts/vaanijyam-api/schedules
+# and fails the deploy if it does not read back.
+[triggers]
+crons = ["0 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vaanijyam-db"
+# Filled by deploy_backend.py at deploy time (resolved via API).
+# Replace only if adopting the wrangler route; it is an identifier, not
+# a secret, but it is deliberately not hardcoded here.
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+# Turnstile (connect-ready, currently NOT connected):
+#   TURNSTILE_SITE_KEY   plain-text var (public; served via GET /api/config)
+#   TURNSTILE_SECRET_KEY Worker secret (dashboard / wrangler secret put)
+# Set the site key FIRST, then the secret — secret alone turns enforcement
+# on with no widget token and checkout fails. Full steps + verification:
+# ~/workspace/vaanijyam-research/RUNBOOK_2026-12-10.md
+# [vars]
+# TURNSTILE_SITE_KEY = ""

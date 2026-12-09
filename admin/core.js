@@ -55,9 +55,58 @@
     return (da === null || db === null) ? null : db - da;
   }
 
+  /* ISO timestamps are additive: legacy records keep date-only fields.
+     A real clock value is accepted from opts.nowIso / state.nowIso only;
+     core never invents a time of day from a date. */
+  function validIsoTimestamp(v) {
+    if (typeof v !== 'string') return null;
+    var m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})?$/.exec(v.trim());
+    if (!m || dayNum(m[1]) === null || +m[2] > 23 || +m[3] > 59 || (m[4] && +m[4] > 59)) return null;
+    var t = Date.parse(v.trim());
+    return isFinite(t) ? new Date(t).toISOString() : null;
+  }
+  function nowIsoOf(state, opts) {
+    return validIsoTimestamp(opts && (opts.nowIso || opts.now)) ||
+      validIsoTimestamp(state && state.nowIso) || null;
+  }
+  function stampCreated(state, record, opts) {
+    record.createdAtIso = nowIsoOf(state, opts);
+    record.statusChangedAt = state.today;
+    record.statusChangedAtIso = record.createdAtIso;
+    record.timestampPrecision = record.createdAtIso ? 'datetime' : 'date';
+    return record;
+  }
+  function touchStatus(state, record, opts) {
+    if (!record) return record;
+    record.statusChangedAt = state.today;
+    var iso = nowIsoOf(state, opts);
+    if (iso) { record.statusChangedAtIso = iso; record.timestampPrecision = 'datetime'; }
+    return record;
+  }
+  // Assignee must be an active staff member (by id or exact name);
+  // null/'' means unassigned. Free-text ghosts are rejected.
+  function resolveAssignee(state, assignee) {
+    if (assignee == null || capText(assignee, 80) === '') return { ok: true, name: null, id: null };
+    var want = capText(assignee, 80);
+    var member = (state.staff || []).filter(function (m) {
+      return m.status === 'active' && (m.id === want || m.name === want);
+    })[0];
+    if (!member) return fail('Assignee is not an active staff member: ' + want);
+    return { ok: true, name: member.name, id: member.id };
+  }
+  function applyAssignment(state, record, resolved, opts) {
+    record.assignedTo = resolved.name;
+    record.assignee = resolved.name; // admin.js task list reads t.assignee
+    record.assignedToId = resolved.id;
+    record.assignedAt = resolved.name ? state.today : null;
+    record.assignedAtIso = resolved.name ? nowIsoOf(state, opts) : null;
+    return record;
+  }
+
   function audit(state, action, ref, detail) {
     state.audit.push({
       at: state.today,
+      atIso: nowIsoOf(state, null),
       actor: state.currentActor || 'Admin',
       action: action,
       ref: ref == null ? '' : String(ref),
@@ -231,18 +280,23 @@
 
   /* ---------------- orders ---------------- */
 
-  function restoreCreditForOrder(state, order) {
+  function restoreCreditForOrder(state, order, maxRestore) {
     var restored = 0;
+    var cap = maxRestore == null ? Infinity : Math.max(0, maxRestore);
     (state.credits || []).forEach(function (credit) {
       if (!Array.isArray(credit.redemptions)) return;
       credit.redemptions.forEach(function (r) {
-        if (r.orderId === order.id && !r.restored) {
-          r.restored = true; r.restoredAt = state.today;
-          credit.balance = (credit.balance != null ? credit.balance : credit.amount) + r.amount;
-          credit.redeemedAmount = Math.max(0, (credit.redeemedAmount || 0) - r.amount);
-          credit.status = credit.balance >= credit.amount ? 'issued' : 'partially_redeemed';
-          restored += r.amount;
-        }
+        if (r.orderId !== order.id || r.restored || restored >= cap) return;
+        var already = r.restoredAmount || 0;
+        var give = Math.min(r.amount - already, cap - restored);
+        if (give <= 0) return;
+        r.restoredAmount = already + give;
+        if (r.restoredAmount >= r.amount) r.restored = true;
+        r.restoredAt = state.today;
+        credit.balance = (credit.balance != null ? credit.balance : credit.amount) + give;
+        credit.redeemedAmount = Math.max(0, (credit.redeemedAmount || 0) - give);
+        credit.status = credit.balance >= credit.amount ? 'issued' : 'partially_redeemed';
+        restored += give;
       });
     });
     if (restored > 0) {
@@ -264,6 +318,8 @@
     if (input.paymentMethod !== 'COD' && input.paymentMethod !== 'Prepaid') {
       return fail("paymentMethod must be 'COD' or 'Prepaid'.");
     }
+    var assignee = resolveAssignee(state, input.assignedTo != null ? input.assignedTo : input.assignee);
+    if (!assignee.ok) return assignee;
 
     // Validate everything before mutating anything.
     var items = [];
@@ -317,9 +373,13 @@
       createdAt: state.today,
       deliveredAt: null,
       codVerified: false,
+      confirmation: input.paymentMethod === 'COD'
+        ? { status: 'pending', attempts: [] } : null,
       timeline: [{ at: state.today, event: 'Order created — stock reserved' }],
       stockReserved: true
     };
+    stampCreated(state, order, input);
+    applyAssignment(state, order, assignee, input);
     state.orders.push(order);
     items.forEach(function (it) {
       addLedger(state, 'reservation', it.productId, it.size, it.qty, order.id, 'Reserved at order creation');
@@ -359,7 +419,7 @@
         if (['new', 'confirmed', 'packed'].indexOf(order.status) === -1) {
           return fail('Prepaid cannot be captured for a ' + order.status + ' order.');
         }
-        if (order.status === 'new' && !order.stockReserved) {
+        if (!order.stockReserved) {
           for (i = 0; i < items.length; i++) {
             b = balances(state, items[i].productId, items[i].size);
             if (b.available < items[i].qty) {
@@ -405,6 +465,22 @@
         }
         var packPayErr = unpaidPrepaidError(order);
         if (packPayErr) return fail(packPayErr);
+        if (!order.stockReserved) {
+          // Legacy confirmed order without a reservation: reserve now
+          // (stock-checked) so dispatch can never drive reserved < 0.
+          for (i = 0; i < items.length; i++) {
+            b = balances(state, items[i].productId, items[i].size);
+            if (b.available < items[i].qty) {
+              return fail('Insufficient stock for ' + (items[i].name || items[i].productId) +
+                ' size ' + items[i].size + ': available ' + b.available +
+                ', needed ' + items[i].qty + '.');
+            }
+          }
+          items.forEach(function (it) {
+            addLedger(state, 'reservation', it.productId, it.size, it.qty, order.id, 'Reserved on pack');
+          });
+          order.stockReserved = true;
+        }
         order.status = 'packed';
         order.timeline.push({ at: state.today, event: 'Packed' });
         break;
@@ -416,6 +492,11 @@
         }
         if (order.codVerified) return fail('COD already verified for ' + order.id + '.');
         order.codVerified = true;
+        var confV = ensureConfirmation(order);
+        confV.status = 'confirmed';
+        confV.confirmedBy = state.currentActor || 'Admin';
+        confV.confirmedAt = state.today;
+        confV.confirmedAtIso = nowIsoOf(state, opts);
         order.timeline.push({ at: state.today, event: 'COD verified' });
         break;
       }
@@ -427,6 +508,20 @@
         if (shipPayErr) return fail(shipPayErr);
         if (order.paymentMethod === 'COD' && !order.codVerified) {
           return fail('COD not verified — verify COD before shipping ' + order.id + '.');
+        }
+        if (!order.stockReserved) {
+          for (i = 0; i < items.length; i++) {
+            b = balances(state, items[i].productId, items[i].size);
+            if (b.available < items[i].qty) {
+              return fail('Insufficient stock for ' + (items[i].name || items[i].productId) +
+                ' size ' + items[i].size + ': available ' + b.available +
+                ', needed ' + items[i].qty + '.');
+            }
+          }
+          items.forEach(function (it) {
+            addLedger(state, 'reservation', it.productId, it.size, it.qty, order.id, 'Reserved on dispatch');
+          });
+          order.stockReserved = true;
         }
         items.forEach(function (it) {
           addLedger(state, 'sale', it.productId, it.size, it.qty, order.id, 'Sold on dispatch');
@@ -491,7 +586,10 @@
         if (order.status !== 'new' && order.status !== 'confirmed' && order.status !== 'packed') {
           return fail('Only new/confirmed/packed orders can be cancelled (current: ' + order.status + ').');
         }
-        if (order.stockReserved || order.status === 'confirmed' || order.status === 'packed') {
+        // Release only a reservation that actually exists. A legacy
+        // confirmed/packed order without one must not mint available
+        // stock (phantom release drove reserved negative).
+        if (order.stockReserved) {
           items.forEach(function (it) {
             addLedger(state, 'release', it.productId, it.size, it.qty, order.id, 'Reservation released on cancel');
           });
@@ -518,6 +616,7 @@
         return fail('Unknown order action: ' + str(action));
     }
 
+    touchStatus(state, order, opts);
     syncShipmentForOrder(state, order, action);
     audit(state, 'order_' + action, order.id, 'Status: ' + order.status +
       ', payment: ' + order.paymentStatus);
@@ -526,7 +625,33 @@
 
   /* ---------------- returns & store credit ---------------- */
 
-  function createReturn(state, orderId) {
+  // Cash actually tendered for an order, net of refunds owed/paid.
+  // Store credit applied is NOT cash; it is restored to its original
+  // credit record on return instead of minting fresh credit.
+  function cashPaidForOrder(state, order) {
+    var net = 0;
+    (state.payments || []).forEach(function (pay) {
+      if (pay.orderId !== order.id) return;
+      if ((pay.method === 'Prepaid' && pay.status === 'paid') ||
+          (pay.method === 'COD' && pay.status === 'collected')) net += pay.amount;
+      if (pay.status === 'refund_pending' || pay.status === 'refunded') net -= pay.amount;
+    });
+    return Math.max(0, net);
+  }
+  // Credit for a return is capped at what was actually tendered:
+  // new credit <= cash paid (COD shortfall / unpaid balance excluded),
+  // plus restoration of the credit portion originally applied.
+  // Total value back can never exceed the returned items' value.
+  function returnCreditCap(state, order, retItems) {
+    var itemsValue = itemsTotal(retItems);
+    var creditPortion = Math.min(Math.max(0, order.creditApplied || 0), itemsValue);
+    var cashCredit = Math.min(itemsValue - creditPortion, cashPaidForOrder(state, order));
+    return { itemsValue: itemsValue, creditPortion: creditPortion,
+      cashCredit: Math.max(0, cashCredit),
+      totalValue: creditPortion + Math.max(0, cashCredit) };
+  }
+
+  function createReturn(state, orderId, opts) {
     var order = findById(state.orders, orderId);
     if (!order) return fail('Order not found: ' + str(orderId));
     if (order.status !== 'delivered' || !order.deliveredAt) {
@@ -554,9 +679,20 @@
         return fail('A return already exists for ' + orderId + ' (' + r.id + ', ' + r.status + ').');
       }
     }
+    opts = opts || {};
+    var reasonCode = null;
+    if (opts.reasonCode != null) {
+      reasonCode = capText(opts.reasonCode, 30).toLowerCase();
+      if (RETURN_REASON_CODES.indexOf(reasonCode) === -1) {
+        return fail('Return reason must be one of: ' + RETURN_REASON_CODES.join(', ') + '.');
+      }
+    }
+    var itemErr = validOrderItems(order);
+    if (itemErr) return fail(itemErr);
     var items = aggregateItems(order.items).map(function (it) {
       return { productId: it.productId, name: it.name, size: it.size, qty: it.qty, unitPrice: it.unitPrice };
     });
+    var cap = returnCreditCap(state, order, items);
     var ret = {
       id: 'RET-' + (++state.seq['return']),
       orderId: order.id,
@@ -565,11 +701,28 @@
       status: 'pending_inspection',
       requestedAt: state.today,
       disposition: null,
-      creditAmount: itemsTotal(items)
+      // New store credit to issue on approval: cash actually paid only.
+      // The credit-applied portion is restored separately (see inspectReturn).
+      creditAmount: cap.cashCredit,
+      creditRestoreAmount: cap.creditPortion,
+      itemsValue: cap.itemsValue
     };
+    if (reasonCode) ret.reasonCode = reasonCode;
+    stampCreated(state, ret, opts);
+    applyAssignment(state, ret, { name: null, id: null }, opts);
     if (order.demo) ret.demo = true;
     state.returns.push(ret);
-    audit(state, 'return_created', ret.id, 'Return for ' + order.id + ', Rs ' + ret.creditAmount);
+    if (opts.exchange) {
+      var holdRes = holdExchangeSize(state, ret.id, opts.exchange);
+      if (!holdRes.ok) {
+        state.returns.pop();
+        state.seq['return']--; // failed creation leaves no trace
+        return holdRes;
+      }
+    }
+    audit(state, 'return_created', ret.id, 'Return for ' + order.id + ', credit capped at Rs ' +
+      ret.creditAmount + ' cash paid' +
+      (ret.creditRestoreAmount ? ' + Rs ' + ret.creditRestoreAmount + ' credit to restore' : ''));
     return { ok: true, 'return': ret, returnRecord: ret };
   }
 
@@ -650,7 +803,7 @@
     return out;
   }
 
-  function inspectReturn(state, returnId, decision, disposition) {
+  function inspectReturn(state, returnId, decision, disposition, opts) {
     var ret = findById(state.returns, returnId);
     if (!ret) return fail('Return not found: ' + str(returnId));
     if (ret.status !== 'pending_inspection') {
@@ -659,25 +812,58 @@
     if (decision !== 'approve' && decision !== 'reject') {
       return fail("decision must be 'approve' or 'reject'.");
     }
+    opts = opts || {};
+    // Validate EVERYTHING before recording QC: a failed inspection must
+    // have no side effects (header rule). Peek at the supplied QC
+    // without mutating, then record it only once the decision is known
+    // to be executable.
+    var disp = disposition == null ? 'restock' : disposition;
+    if (decision === 'approve' && disp !== 'restock' && disp !== 'quarantine') {
+      return fail("disposition must be 'restock' or 'quarantine'.");
+    }
+    var peekQc = opts.qc ? validateQc(opts.qc) : null;
+    if (opts.qc && !peekQc) return fail('QC details are invalid.');
+    if (opts.reasonCode != null &&
+        RETURN_REASON_CODES.indexOf(capText(opts.reasonCode, 30).toLowerCase()) === -1) {
+      return fail('Return reason must be one of: ' + RETURN_REASON_CODES.join(', ') + '.');
+    }
+    var effectiveQc = peekQc || ret.qc;
+    if (decision === 'approve' && effectiveQc && (effectiveQc.worn || effectiveQc.damaged) &&
+        disp === 'restock') {
+      return fail('QC recorded this return as ' +
+        (effectiveQc.worn ? 'worn' : 'damaged') +
+        ' — approve with quarantine (do not restock) or reject it.');
+    }
+    if (decision === 'approve') {
+      var existingCredit = null;
+      state.credits.forEach(function (c) { if (c.returnId === ret.id) existingCredit = c; });
+      if (existingCredit) return fail('Store credit already issued for ' + ret.id + '.');
+      if (!findById(state.orders, ret.orderId)) {
+        return fail('Order not found for return ' + ret.id + '.');
+      }
+      var retItemErr = validOrderItems({ id: ret.id, items: ret.items });
+      if (retItemErr) return fail(retItemErr);
+    }
+    if (opts.qc) {
+      var qcRes = recordReturnQc(state, ret.id, { qc: opts.qc, reasonCode: opts.reasonCode });
+      if (!qcRes.ok) return qcRes;
+    }
 
     if (decision === 'reject') {
+      settleExchangeHold(state, ret, 'released', 'return rejected');
       ret.status = 'rejected';
       ret.disposition = null;
       ret.creditAmount = 0;
+      ret.creditRestoreAmount = 0;
+      touchStatus(state, ret, opts || {});
       audit(state, 'return_rejected', ret.id, 'Rejected after inspection; no credit issued');
       return { ok: true, 'return': ret, returnRecord: ret, credit: null };
     }
 
-    var disp = disposition == null ? 'restock' : disposition;
-    if (disp !== 'restock' && disp !== 'quarantine') {
-      return fail("disposition must be 'restock' or 'quarantine'.");
-    }
-    // Credit is issued exactly once per return.
-    var existing = null;
-    state.credits.forEach(function (c) { if (c.returnId === ret.id) existing = c; });
-    if (existing) return fail('Store credit already issued for ' + ret.id + '.');
-
-    var amount = itemsTotal(ret.items);
+    var order = findById(state.orders, ret.orderId);
+    if (!order) return fail('Order not found for return ' + ret.id + '.');
+    var cap = returnCreditCap(state, order, ret.items);
+    var amount = cap.cashCredit;
     aggregateItems(ret.items).forEach(function (it) {
       addLedger(state, disp === 'restock' ? 'return_restock' : 'return_quarantine',
         it.productId, it.size, it.qty, ret.id,
@@ -686,26 +872,40 @@
     ret.status = 'approved';
     ret.disposition = disp;
     ret.creditAmount = amount;
-    var credit = {
-      id: 'CR-' + (++state.seq.credit),
-      amount: amount,
-      balance: amount,
-      redeemedAmount: 0,
-      redemptions: [],
-      // Store-credit validity has not been confirmed by the owner, so no
-      // expiry date is invented here. expiresAt stays null until the owner
-      // sets a validity period; enforcement below only acts on a set date.
-      expiresAt: null,
-      customerId: ret.customerId,
-      returnId: ret.id,
-      status: 'issued',
-      at: state.today
-    };
-    if (ret.demo) credit.demo = true;
-    state.credits.push(credit);
+    ret.creditRestoreAmount = cap.creditPortion;
+    ret.itemsValue = cap.itemsValue;
+    touchStatus(state, ret, opts || {});
+    // Restore the portion originally paid by store credit to its original
+    // credit record(s); only the cash-paid portion becomes new credit.
+    var restored = cap.creditPortion > 0
+      ? restoreCreditForOrder(state, order, cap.creditPortion) : 0;
+    ret.creditRestored = restored;
+    var credit = null;
+    if (amount > 0) {
+      credit = {
+        id: 'CR-' + (++state.seq.credit),
+        amount: amount,
+        balance: amount,
+        redeemedAmount: 0,
+        redemptions: [],
+        // Store-credit validity has not been confirmed by the owner, so no
+        // expiry date is invented here. expiresAt stays null until the owner
+        // sets a validity period; enforcement below only acts on a set date.
+        expiresAt: null,
+        customerId: ret.customerId,
+        returnId: ret.id,
+        status: 'issued',
+        at: state.today
+      };
+      if (ret.demo) credit.demo = true;
+      stampCreated(state, credit, opts || {});
+      state.credits.push(credit);
+    }
     audit(state, 'return_approved', ret.id,
-      'Approved (' + disp + '); store credit ' + credit.id + ' Rs ' + amount);
-    return { ok: true, 'return': ret, returnRecord: ret, credit: credit };
+      'Approved (' + disp + '); ' +
+      (credit ? 'store credit ' + credit.id + ' Rs ' + amount + ' (capped at cash paid)' : 'no new store credit (no cash was paid)') +
+      (restored ? '; Rs ' + restored + ' original store credit restored' : ''));
+    return { ok: true, 'return': ret, returnRecord: ret, credit: credit, creditRestored: restored };
   }
 
   /* ---------------- store credit balance / redemption (H2) ---------------- */
@@ -743,7 +943,7 @@
     credit.balance = balance - amount;
     credit.redeemedAmount = (credit.redeemedAmount || 0) + amount;
     if (!Array.isArray(credit.redemptions)) credit.redemptions = [];
-    credit.redemptions.push({ orderId: order.id, amount: amount, at: state.today });
+    credit.redemptions.push({ orderId: order.id, amount: amount, at: state.today, atIso: nowIsoOf(state, null) });
     credit.status = credit.balance === 0 ? 'redeemed' : 'partially_redeemed';
     order.creditApplied = (order.creditApplied || 0) + amount;
     (state.shipments || []).forEach(function (sh) {
@@ -762,6 +962,7 @@
     if (pay.status !== 'refund_pending') return fail('Only a refund-pending payment can be marked refunded (current: ' + pay.status + ').');
     pay.status = 'refunded';
     pay.refundedAt = state.today;
+    pay.refundedAtIso = nowIsoOf(state, opts);
     pay.refundMethod = capText(opts.method, 40) || 'Manual';
     pay.refundRef = capText(opts.ref, 80) || null;
     var ord = findById(state.orders, pay.orderId);
@@ -863,14 +1064,24 @@
     var title = capText(input.title, 160);
     if (!title) return fail('Task title is required.');
     if (input.due && dayNum(input.due) === null) return fail('Due date must be a valid date (YYYY-MM-DD).');
+    var taskAssignee = resolveAssignee(state,
+      input.assignedTo != null ? input.assignedTo : input.assignee);
+    if (!taskAssignee.ok) return taskAssignee;
+    var priority = input.priority == null ? 'normal' : capText(input.priority, 20).toLowerCase();
+    if (['low', 'normal', 'high', 'urgent'].indexOf(priority) === -1) {
+      return fail('Task priority must be low, normal, high or urgent.');
+    }
     var task = {
       id: 'TASK-' + (++state.seq.task),
       title: title,
       due: input.due ? String(input.due) : state.today,
       done: false,
       status: 'open',
+      priority: priority,
       createdAt: state.today
     };
+    stampCreated(state, task, input);
+    applyAssignment(state, task, taskAssignee, input);
     if (input.leadId) task.leadId = input.leadId;
     if (input.customerId) task.customerId = input.customerId;
     if (input.orderId) task.orderId = input.orderId;
@@ -879,13 +1090,119 @@
     return { ok: true, task: task };
   }
 
-  function toggleTask(state, taskId) {
+  function toggleTask(state, taskId, opts) {
     var task = findById(state.tasks, taskId);
     if (!task) return fail('Task not found: ' + str(taskId));
     task.done = !task.done;
     task.status = task.done ? 'done' : 'open';
+    touchStatus(state, task, opts || {});
     audit(state, 'task_toggled', task.id, task.title + ' -> ' + task.status);
     return { ok: true, task: task };
+  }
+
+  /* ---- assignment + SLA (ops basics, back-compatible) ---- */
+  var WORK_COLLECTIONS = {
+    order: 'orders', orders: 'orders', task: 'tasks', tasks: 'tasks',
+    'return': 'returns', returns: 'returns', issue: 'issues', issues: 'issues',
+    lead: 'leads', leads: 'leads', shipment: 'shipments', shipments: 'shipments',
+    chat: 'chats', chats: 'chats'
+  };
+  function assignWork(state, kind, id, assignee, opts) {
+    opts = opts || {};
+    var coll = WORK_COLLECTIONS[str(kind).toLowerCase()];
+    if (!coll) return fail('Unknown work kind: ' + str(kind) +
+      ' (use order, task, return, issue, lead, shipment or chat).');
+    var record = findById(state[coll] || [], id);
+    if (!record) return fail('Work record not found: ' + str(id));
+    var resolved = resolveAssignee(state, assignee);
+    if (!resolved.ok) return resolved;
+    applyAssignment(state, record, resolved, opts);
+    if (coll === 'issues' || coll === 'leads') record.owner = resolved.name || 'Store team';
+    audit(state, 'work_assigned', record.id,
+      str(kind) + ' ' + record.id + (resolved.name ? ' assigned to ' + resolved.name : ' unassigned'));
+    return { ok: true, kind: str(kind).toLowerCase(), record: record, assignedTo: resolved.name };
+  }
+  function myQueue(state, assignee) {
+    var resolved = resolveAssignee(state, assignee);
+    if (!resolved.ok || !resolved.name) {
+      return { ok: false, error: resolved.ok ? 'Assignee is required.' : resolved.error,
+        assignee: null, total: 0, orders: [], tasks: [], returns: [], issues: [], leads: [], shipments: [] };
+    }
+    function mine(list, openFn) {
+      return (list || []).filter(function (r) {
+        return (r.assignedTo === resolved.name || r.assignee === resolved.name ||
+          r.assignedToId === resolved.id) && openFn(r);
+      });
+    }
+    var q = {
+      ok: true, assignee: resolved.name, assignedToId: resolved.id,
+      orders: mine(state.orders, function (o) {
+        return ['new', 'confirmed', 'packed', 'shipped'].indexOf(o.status) !== -1; }),
+      tasks: mine(state.tasks, function (t) { return !t.done; }),
+      returns: mine(state.returns, function (r) { return r.status === 'pending_inspection'; }),
+      issues: mine(state.issues, function (i) {
+        return ['open', 'waiting-customer', 'waiting-internal'].indexOf(i.status) !== -1; }),
+      leads: mine(state.leads, function (l) {
+        return ['converted', 'lost'].indexOf(l.status) === -1; }),
+      shipments: mine(state.shipments, function (sh) {
+        return ['delivered', 'cancelled', 'rto-received'].indexOf(sh.status) === -1; })
+    };
+    q.total = q.orders.length + q.tasks.length + q.returns.length +
+      q.issues.length + q.leads.length + q.shipments.length;
+    q.counts = { orders: q.orders.length, tasks: q.tasks.length, returns: q.returns.length,
+      issues: q.issues.length, leads: q.leads.length, shipments: q.shipments.length };
+    return q;
+  }
+  // Pure SLA evaluation. opts: {now (ISO datetime or YYYY-MM-DD),
+  // slaHours, dueSoonHours}. Deadline from slaDueAtIso/slaDueDate/due/
+  // dueDate if present, else start + slaHours. Date-only records are
+  // evaluated at day precision and say so; no time is invented.
+  function slaStatus(record, opts) {
+    opts = opts || {};
+    if (!record || typeof record !== 'object') {
+      return { status: 'unknown', precision: null, ageHours: null, remainingHours: null, deadlineIso: null };
+    }
+    if (record.done || ['done', 'resolved', 'closed', 'delivered', 'cancelled',
+        'converted', 'lost', 'approved', 'rejected', 'rto-received'].indexOf(record.status) !== -1) {
+      return { status: 'closed', precision: record.timestampPrecision || 'date',
+        ageHours: null, remainingHours: null, deadlineIso: null };
+    }
+    var nowIso = validIsoTimestamp(opts.now || opts.nowIso);
+    var nowDate = nowIso ? nowIso.slice(0, 10)
+      : (dayNum(opts.now || opts.today) !== null ? str(opts.now || opts.today).slice(0, 10) : null);
+    if (!nowDate) {
+      return { status: 'unknown', precision: null, ageHours: null, remainingHours: null, deadlineIso: null };
+    }
+    var startIso = validIsoTimestamp(record.statusChangedAtIso) ||
+      validIsoTimestamp(record.createdAtIso) || validIsoTimestamp(record.assignedAtIso);
+    var startDate = str(record.statusChangedAt || record.createdAt || record.createdDate ||
+      record.requestedAt || record.assignedAt || '').slice(0, 10);
+    var deadlineIso = validIsoTimestamp(record.slaDueAtIso || record.dueAtIso);
+    var deadlineDate = str(record.slaDueDate || record.dueDate || record.due || '').slice(0, 10);
+    if (!deadlineIso && dayNum(deadlineDate) === null && opts.slaHours != null) {
+      if (startIso && nowIso) {
+        deadlineIso = new Date(Date.parse(startIso) + opts.slaHours * 3600000).toISOString();
+      } else if (dayNum(startDate) !== null) {
+        deadlineDate = addDays(startDate, Math.ceil(opts.slaHours / 24));
+      }
+    }
+    var dueSoonHours = opts.dueSoonHours != null ? opts.dueSoonHours
+      : (opts.slaHours != null ? Math.max(2, opts.slaHours * 0.25) : 24);
+    if (deadlineIso && nowIso) {
+      var remainingH = (Date.parse(deadlineIso) - Date.parse(nowIso)) / 3600000;
+      var ageH = startIso ? (Date.parse(nowIso) - Date.parse(startIso)) / 3600000 : null;
+      return { status: remainingH < 0 ? 'breached' : (remainingH <= dueSoonHours ? 'due-soon' : 'within'),
+        precision: 'datetime', ageHours: ageH, remainingHours: remainingH, deadlineIso: deadlineIso };
+    }
+    var dl = deadlineIso ? deadlineIso.slice(0, 10) : deadlineDate;
+    if (dayNum(dl) === null) {
+      return { status: 'unknown', precision: 'date', ageHours: null, remainingHours: null, deadlineIso: null };
+    }
+    var remainingDays = daysBetween(nowDate, dl);
+    var ageDays = dayNum(startDate) !== null ? daysBetween(startDate, nowDate) : null;
+    return { status: remainingDays < 0 ? 'breached' : (remainingDays === 0 ? 'due-soon' : 'within'),
+      precision: 'date', ageHours: ageDays === null ? null : ageDays * 24,
+      remainingHours: remainingDays * 24, deadlineIso: null, deadlineDate: dl };
   }
 
   function replyChat(state, chatId, text, opts) {
@@ -1052,61 +1369,125 @@
          (o.paymentMethod === 'COD' && o.status === 'delivered' && o.paymentStatus !== 'collected'));
     });
   }
+  // Signed-ledger finance helpers. A status flip must never remove a
+  // term without its successor: refund_pending -> refunded keeps the
+  // subtraction; credit outstanding -> redeemed keeps the subtraction.
+  function creditRedeemedOf(state, credit) {
+    if (!credit) return 0;
+    var redeemed = Math.max(0, credit.redeemedAmount || 0);
+    var expired = credit.status === 'expired' ||
+      (credit.expiresAt && daysBetween(credit.expiresAt, state.today) > 0);
+    // Legacy partially-redeemed credits may lack redeemedAmount.
+    if (!expired && credit.balance != null) {
+      redeemed = Math.max(redeemed, Math.max(0, (credit.amount || 0) - credit.balance));
+    }
+    return redeemed;
+  }
   function customerSummary(state, customerId) {
-    var paid = 0, refundsPending = 0;
+    var paid = 0, refundsPending = 0, refundsPaid = 0;
     state.payments.forEach(function (pay) {
       if (pay.customerId !== customerId) return;
       if ((pay.method === 'Prepaid' && pay.status === 'paid') ||
           (pay.method === 'COD' && pay.status === 'collected')) paid += pay.amount;
       if (pay.status === 'refund_pending') refundsPending += pay.amount;
+      if (pay.status === 'refunded') refundsPaid += pay.amount;
     });
     var creditOutstanding = customerCreditBalance(state, customerId);
+    var creditRedeemed = (state.credits || []).reduce(function (n, c) {
+      return n + (c.customerId === customerId ? creditRedeemedOf(state, c) : 0);
+    }, 0);
     return {
       paidCollected: paid,
       refundsPending: refundsPending,
+      refundsPaid: refundsPaid,
       creditOutstanding: creditOutstanding,
-      // Net cash retained after refunds owed and credit still owed back.
-      netSpent: paid - refundsPending - creditOutstanding
+      creditRedeemed: creditRedeemed,
+      // Net cash retained: paying a refund or redeeming credit can
+      // never raise this figure.
+      netSpent: paid - refundsPending - refundsPaid - creditOutstanding - creditRedeemed
     };
   }
 
-  // Finance definitions (all computed from payment/expense/credit records):
-  //   gatewayCollected  = prepaid payments with status 'paid'
-  //   codCollected      = COD payments with status 'collected'
-  //   codPendingCourier = COD orders shipped/delivered but not yet collected
-  //                       (cash still with courier/customer, not in hand)
-  //   refundsPending    = payments with status 'refund_pending'
-  //   storeCreditIssued = credits with status 'issued'
-  //   expensesTotal     = sum of recorded expenses
-  //   collectedTotal    = gatewayCollected + codCollected
-  //   contribution      = collectedTotal - expensesTotal - refundsPending
-  //                       - storeCreditIssued (store credit is a liability:
-  //                       money already collected that is owed back as goods)
-  //                       (NOT profit: product cost / ad spend may be missing,
-  //                       which is exactly what missingCosts + complete flag)
+  // SINGLE definition of COD pending, read by Finance, Shipping,
+  // Action Centre and fulfilment summary alike. A shipped COD order is
+  // a receivable at risk (customer has paid nobody yet), NOT cash with
+  // the courier; delivered-uncollected is shown separately. A shipment
+  // record is not required and codRemittedDate does not remove a row:
+  // only actual collection does.
+  function codPendingRows(state) {
+    return (state.orders || []).filter(function (o) {
+      return o.paymentMethod === 'COD' &&
+        o.paymentStatus !== 'collected' && o.paymentStatus !== 'cancelled' &&
+        (o.status === 'shipped' || o.status === 'delivered') &&
+        Math.max(0, (o.total || 0) - (o.creditApplied || 0)) > 0;
+    }).map(function (o) {
+      var shipment = (state.shipments || []).filter(function (sh) {
+        return sh.orderId === o.id;
+      })[0] || null;
+      var since = o.status === 'delivered'
+        ? (o.deliveredAt || (shipment && shipment.deliveredDate) || o.createdAt)
+        : ((shipment && shipment.dispatchedDate) || o.createdAt);
+      var age = daysBetween(since, state.today);
+      return {
+        shipment: shipment, order: o,
+        amount: Math.max(0, (o.total || 0) - (o.creditApplied || 0)),
+        bucket: o.status === 'delivered' ? 'delivered-uncollected' : 'in-transit',
+        sinceDate: since || null,
+        ageDays: age === null ? null : Math.max(0, age)
+      };
+    });
+  }
+
+  // Finance definitions (signed ledger; all computed from records):
+  //   grossOrderValue   = sum of non-cancelled order totals [demand;
+  //                       NOT collected cash, NOT revenue, NOT profit]
+  //   cashCollected     = prepaid 'paid' + COD 'collected' payments only
+  //                       (unpaid COD is never collected cash)
+  //   cashRetained      = cashCollected - refundsPaid - refundsPending
+  //   contribution      = cashRetained - expensesTotal
+  //                       - storeCreditOutstanding - storeCreditRedeemed
+  //                       (credit-settled sales add no contribution;
+  //                       redemption and refund payout are neutral.
+  //                       NOT profit: COGS/fees may be missing, which is
+  //                       what missingCosts + complete:false flag.)
+  //   codPendingCourier = legacy name for total COD receivable pending
+  //                       (in-transit + delivered-uncollected, see
+  //                       codPendingRows — the one reconciling definition)
   function financeSummary(state) {
-    var gatewayCollected = 0, codCollected = 0, refundsPending = 0;
+    var gatewayCollected = 0, codCollected = 0, refundsPending = 0, refundsPaid = 0;
     state.payments.forEach(function (p) {
       if (p.method === 'Prepaid' && p.status === 'paid') gatewayCollected += p.amount;
       if (p.method === 'COD' && p.status === 'collected') codCollected += p.amount;
       if (p.status === 'refund_pending') refundsPending += p.amount;
+      if (p.status === 'refunded') refundsPaid += p.amount;
     });
-    var codPendingCourier = 0;
-    state.orders.forEach(function (o) {
-      if (o.paymentMethod === 'COD' && o.paymentStatus !== 'collected' && o.paymentStatus !== 'cancelled' &&
-          (o.status === 'shipped' || o.status === 'delivered')) {
-        codPendingCourier += Math.max(0, o.total - (o.creditApplied || 0));
-      }
+    var codRows = codPendingRows(state);
+    var codPendingCourier = codRows.reduce(function (n, r) { return n + r.amount; }, 0);
+    var codInTransit = codRows.filter(function (r) { return r.bucket === 'in-transit'; })
+      .reduce(function (n, r) { return n + r.amount; }, 0);
+    var codDeliveredUncollected = codPendingCourier - codInTransit;
+    var codPendingAging = { '0-2': 0, '3-7': 0, '8-14': 0, '15+': 0, unknown: 0 };
+    codRows.forEach(function (r) {
+      if (r.ageDays === null) codPendingAging.unknown += r.amount;
+      else if (r.ageDays <= 2) codPendingAging['0-2'] += r.amount;
+      else if (r.ageDays <= 7) codPendingAging['3-7'] += r.amount;
+      else if (r.ageDays <= 14) codPendingAging['8-14'] += r.amount;
+      else codPendingAging['15+'] += r.amount;
     });
-    // Liability is the OUTSTANDING balance only; redeemed/expired credit
-    // is no longer owed. Field name kept for compatibility.
-    var storeCreditIssued = state.credits.reduce(function (n, c) {
+    // Liability is the OUTSTANDING balance only; redeemed credit stays
+    // subtracted in contribution so redemption creates nothing.
+    var storeCreditOutstanding = state.credits.reduce(function (n, c) {
       return n + creditBalanceOf(state, c);
     }, 0);
     var storeCreditRedeemed = state.credits.reduce(function (n, c) {
-      return n + (c.redeemedAmount || 0);
+      return n + creditRedeemedOf(state, c);
     }, 0);
     var expensesTotal = state.expenses.reduce(function (n, e) { return n + e.amount; }, 0);
+    var grossOrderValue = 0, deliveredOrderValue = 0;
+    (state.orders || []).forEach(function (o) {
+      if (o.status !== 'cancelled') grossOrderValue += o.total || 0;
+      if (o.status === 'delivered') deliveredOrderValue += o.total || 0;
+    });
 
     function hasCostCategory(name) {
       var target = name.toLowerCase().replace(/[\s_]+/g, ' ');
@@ -1120,6 +1501,7 @@
     });
 
     var collectedTotal = gatewayCollected + codCollected;
+    var cashRetained = collectedTotal - refundsPaid - refundsPending;
     var vendorPayableTotal = 0, purchasePaymentsTotal = 0;
     try { vendorPayableTotal = vendorPayables(state).reduce(function (n, v) { return n + Math.max(0, v.payable); }, 0); } catch (e) {}
     (state.purchaseOrders || []).forEach(function (po) { if (po.status !== 'cancelled') purchasePaymentsTotal += (po.amountPaid || 0); });
@@ -1134,16 +1516,35 @@
       refundsPendingCount: refundPendingList.length,
       oldestRefundAgeDays: oldestRefundAgeDays,
       codShortfallTotal: codShortfallTotal,
+      grossOrderValue: grossOrderValue,
+      deliveredOrderValue: deliveredOrderValue,
       gatewayCollected: gatewayCollected,
       codCollected: codCollected,
+      cashCollected: collectedTotal,
+      cashRetained: cashRetained,
       codPendingCourier: codPendingCourier,
+      codPendingTotal: codPendingCourier,
+      codPendingCount: codRows.length,
+      codInTransit: codInTransit,
+      codDeliveredUncollected: codDeliveredUncollected,
+      codPendingAging: codPendingAging,
       refundsPending: refundsPending,
-      storeCreditIssued: storeCreditIssued,
-      storeCreditOutstanding: storeCreditIssued,
+      refundsPaid: refundsPaid,
+      storeCreditIssued: storeCreditOutstanding,
+      storeCreditOutstanding: storeCreditOutstanding,
       storeCreditRedeemed: storeCreditRedeemed,
       expensesTotal: expensesTotal,
       collectedTotal: collectedTotal,
-      contribution: collectedTotal - expensesTotal - refundsPending - storeCreditIssued,
+      contribution: cashRetained - expensesTotal -
+        storeCreditOutstanding - storeCreditRedeemed,
+      contributionBasis: 'cash retained less expenses less store credit issued (outstanding + redeemed); credit-settled sales excluded',
+      profit: null,
+      profitStatus: 'incomplete — per-order product cost, fees and period matching are not recorded, so profit cannot be stated',
+      definitions: {
+        grossOrderValue: 'Gross order value (non-cancelled orders) — demand only, not collected cash or profit',
+        cashCollected: 'Cash actually collected (prepaid paid + COD collected); unpaid COD excluded',
+        contribution: 'Cash retained after refunds, expenses and store credit issued — not profit while costs are incomplete'
+      },
       missingCosts: missingCosts,
       costCategoriesPresent: costCategoriesPresent,
       // Never 'complete' from category presence alone (a Rs 1 token entry
@@ -1265,11 +1666,11 @@
   function salesSeries(state, days) {
     days = isPosInt(days) ? days : 14;
     var buckets = {};
-    seriesDays(state, days).forEach(function (d) { buckets[d] = { date: d, value: 0, orders: 0 }; });
+    seriesDays(state, days).forEach(function (d) { buckets[d] = { date: d, value: 0, grossOrderValue: 0, orders: 0 }; });
     state.orders.forEach(function (o) {
       if (o.status === 'cancelled') return;
       var key = str(o.createdAt).slice(0, 10);
-      if (buckets[key]) { buckets[key].value += o.total; buckets[key].orders++; }
+      if (buckets[key]) { buckets[key].value += o.total; buckets[key].grossOrderValue += o.total; buckets[key].orders++; }
     });
     return Object.keys(buckets).sort().map(function (k) { return buckets[k]; });
   }
@@ -1299,8 +1700,8 @@
     state.orders.forEach(function (o) {
       if (o.status === 'cancelled') return;
       var ch = o.channel || 'Website';
-      if (!map[ch]) map[ch] = { channel: ch, count: 0, value: 0 };
-      map[ch].count++; map[ch].value += o.total;
+      if (!map[ch]) map[ch] = { channel: ch, count: 0, value: 0, grossOrderValue: 0 };
+      map[ch].count++; map[ch].value += o.total; map[ch].grossOrderValue += o.total;
     });
     return Object.keys(map).sort().map(function (k) { return map[k]; });
   }
@@ -1498,13 +1899,14 @@
       else if (e.type === 'purchase') {
         r.purchases++;
         var order = findById(state.orders, e.orderId);
-        if (order) order.items.forEach(function (it) {
+        if (order && order.status !== 'cancelled') order.items.forEach(function (it) {
           if (it.productId === e.productId) r.revenue += it.qty * it.unitPrice;
         });
       }
     });
     var out = Object.keys(map).map(function (k) {
       var r = map[k];
+      r.grossOrderValue = r.revenue; // gross order value, not collected cash/profit
       r.viewSessions = Object.keys(r.sessions).length;
       delete r.sessions;
       r.viewToCartPct = r.views ? Math.round(1000 * r.carts / r.views) / 10 : 0;
@@ -1521,7 +1923,7 @@
       c.views += r.views; c.carts += r.carts; c.purchases += r.purchases;
       c.revenue += r.revenue; c.products++;
     });
-    return Object.keys(map).map(function (k) { return map[k]; })
+    return Object.keys(map).map(function (k) { map[k].grossOrderValue = map[k].revenue; return map[k]; })
       .sort(function (a, b) { return b.views - a.views; });
   }
   function searchTerms(state, days) {
@@ -1553,12 +1955,13 @@
       else if (e.type === 'purchase') {
         r.purchases++;
         var order = findById(state.orders, e.orderId);
-        if (order) r.revenue += order.total;
+        if (order && order.status !== 'cancelled') r.revenue += order.total;
       }
     });
     return Object.keys(map).map(function (k) {
       var r = map[k];
       r.sessionCount = Object.keys(r.sessions).length; delete r.sessions;
+      r.grossOrderValue = r.revenue;
       r.conversionPct = r.sessionCount ? Math.round(1000 * r.purchases / r.sessionCount) / 10 : 0;
       return r;
     }).sort(function (a, b) { return b.sessionCount - a.sessionCount; });
@@ -1664,6 +2067,9 @@
       handle = capText(input.instagramHandle, 60);
     if (!name && !phone && !handle) return fail('A lead needs a name, phone or Instagram handle.');
     if (input.productId && !findProduct(state, input.productId)) return fail('Product not found: ' + str(input.productId));
+    var leadAssigneeCheck = resolveAssignee(state,
+      input.assignedTo != null ? input.assignedTo : input.assignee);
+    if (!leadAssigneeCheck.ok) return leadAssigneeCheck;
     var lead = {
       id: 'LEAD-' + (++state.seq.lead), createdDate: state.today, name: name, phone: phone,
       instagramHandle: handle, source: source, medium: capText(input.medium, 40),
@@ -1678,6 +2084,12 @@
       consent: { whatsapp: !!input.whatsappConsent, marketing: !!input.marketingConsent,
         source: capText(input.consentSource, 80) || 'Recorded when the lead was created', date: state.today }
     };
+    stampCreated(state, lead, input);
+    var leadAssignee = resolveAssignee(state,
+      input.assignedTo != null ? input.assignedTo : input.assignee);
+    if (!leadAssignee.ok) return leadAssignee;
+    applyAssignment(state, lead, leadAssignee, input);
+    if (leadAssignee.name) lead.owner = leadAssignee.name;
     var duplicates = leadDuplicates(state, lead);
     state.leads.push(lead);
     if (lead.nextFollowUpDate) {
@@ -1721,6 +2133,7 @@
       var t = addTask(state, { title: 'Follow up lead ' + (lead.name || lead.id), due: opts.nextFollowUpDate });
       if (t.ok) t.task.leadId = lead.id;
     }
+    touchStatus(state, lead, opts);
     audit(state, 'lead_' + to, lead.id, 'Lead moved to ' + to);
     return { ok: true, lead: lead };
   }
@@ -1746,7 +2159,7 @@
       if (l.status === 'converted') {
         r.converted++;
         var order = l.orderId ? findById(state.orders, l.orderId) : null;
-        if (order) { r.orders++; r.revenue += order.total; }
+        if (order && order.status !== 'cancelled') { r.orders++; r.revenue += order.total; }
       }
     });
     return Object.keys(map).map(function (k) {
@@ -1754,6 +2167,7 @@
       r.contactedPct = r.leads ? Math.round(1000 * r.contacted / r.leads) / 10 : 0;
       r.convertedPct = r.leads ? Math.round(1000 * r.converted / r.leads) / 10 : 0;
       var sorted = r.responseDays.slice().sort(function (a, b) { return a - b; });
+      r.grossOrderValue = r.revenue;
       r.medianFirstResponseDays = sorted.length
         ? sorted[Math.floor(sorted.length / 2)] : null;
       delete r.responseDays;
@@ -1844,9 +2258,10 @@
     var revenue = 0, orders = 0;
     converted.forEach(function (l) {
       var order = l.orderId ? findById(state.orders, l.orderId) : null;
-      if (order) { orders++; revenue += order.total; }
+      if (order && order.status !== 'cancelled') { orders++; revenue += order.total; }
     });
-    return { postId: postId, leads: leads.length, converted: converted.length, orders: orders, revenue: revenue };
+    return { postId: postId, leads: leads.length, converted: converted.length, orders: orders,
+      revenue: revenue, grossOrderValue: revenue };
   }
   function postPerformance(state) {
     var published = (state.contentPosts || []).filter(function (p) {
@@ -1859,7 +2274,7 @@
         productId: p.productId, publishedDate: p.publishedDate, metrics: m,
         engagementRatePct: m.reach ? Math.round(1000 * (m.likes + m.comments + m.saves + m.shares) / m.reach) / 10 : 0,
         savesRatePct: m.reach ? Math.round(1000 * m.saves / m.reach) / 10 : 0,
-        leads: attr.leads, orders: attr.orders, revenue: attr.revenue, demo: !!p.demo, metricsSource: p.metricsSource || null };
+        leads: attr.leads, orders: attr.orders, revenue: attr.revenue, grossOrderValue: attr.revenue, demo: !!p.demo, metricsSource: p.metricsSource || null };
     }).sort(function (a, b) { return b.metrics.reach - a.metrics.reach; });
     var byFormat = {};
     rows.forEach(function (r) {
@@ -1868,7 +2283,8 @@
       f.posts++; f.reach += r.metrics.reach; f.linkClicks += r.metrics.linkClicks;
       f.leads += r.leads; f.revenue += r.revenue;
     });
-    return { rows: rows, byFormat: Object.keys(byFormat).map(function (k) { return byFormat[k]; }) };
+    return { rows: rows, byFormat: Object.keys(byFormat).map(function (k) {
+      byFormat[k].grossOrderValue = byFormat[k].revenue; return byFormat[k]; }) };
   }
   function contentCalendar(state) {
     var posts = (state.contentPosts || []).slice().sort(function (a, b) {
@@ -1895,7 +2311,7 @@
     state.customers.forEach(function (c) {
       var orders = customerOrdersOf(state, c.id);
       var summary = customerSummary(state, c.id);
-      var netCollected = summary.paidCollected - summary.refundsPending;
+      var netCollected = summary.netSpent;
       var last = orders.reduce(function (m, o) {
         var d = str(o.createdAt).slice(0, 10);
         return d > m ? d : m;
@@ -1916,13 +2332,13 @@
       if (orders.length && orders.every(function (o) { return o.paymentMethod === 'COD'; })) segs.push('cod-only');
       if (orders.length && orders.every(function (o) { return o.paymentMethod === 'Prepaid'; })) segs.push('prepaid');
       byCustomer[c.id] = segs;
-      segs.forEach(function (k) { counts[k]++; revenue[k] += summary.paidCollected; });
+      segs.forEach(function (k) { counts[k]++; revenue[k] += summary.netSpent; });
     });
     return {
       byCustomer: byCustomer, counts: counts,
       summary: SEGMENT_DEFS.map(function (d) {
         return { key: d[0], label: d[1], rule: d[2], count: counts[d[0]],
-          collectedRevenue: revenue[d[0]],
+          collectedRevenue: revenue[d[0]], netRetained: revenue[d[0]],
           customerIds: state.customers.filter(function (c) {
             return byCustomer[c.id].indexOf(d[0]) !== -1;
           }).map(function (c) { return c.id; }) };
@@ -2416,6 +2832,9 @@
     }
     var category = ['size-fit', 'delivery', 'quality', 'payment', 'exchange', 'complaint', 'other']
       .indexOf(input.category) !== -1 ? input.category : 'other';
+    var issueAssignee = resolveAssignee(state,
+      input.assignedTo != null ? input.assignedTo : input.assignee);
+    if (!issueAssignee.ok) return issueAssignee;
     var issue = {
       id: 'ISSUE-' + (++state.seq.issue), createdDate: state.today,
       customerId: input.customerId || null, orderId: input.orderId || null,
@@ -2426,6 +2845,9 @@
       slaDueDate: addDays(state.today, 1), resolutionNote: null, resolvedDate: null,
       reopenCount: 0, linkedReturnId: input.linkedReturnId || null, linkedTaskId: null
     };
+    stampCreated(state, issue, input);
+    applyAssignment(state, issue, issueAssignee, input);
+    if (issueAssignee.name) issue.owner = issueAssignee.name;
     state.issues.push(issue);
     audit(state, 'issue_created', issue.id, title);
     return { ok: true, issue: issue };
@@ -2450,6 +2872,7 @@
       issue.resolutionNote = capText(opts.resolutionNote, 500);
       issue.resolvedDate = state.today;
     }
+    touchStatus(state, issue, opts);
     audit(state, 'issue_' + to, issue.id, issue.title + ' -> ' + to);
     return { ok: true, issue: issue };
   }
@@ -2999,7 +3422,7 @@
       var revenue = 0;
       attributedLeads.forEach(function (l) {
         var order = l.orderId ? findById(state.orders, l.orderId) : null;
-        if (order) revenue += order.total;
+        if (order && order.status !== 'cancelled') revenue += order.total;
       });
       state.campaigns.push({
         id: 'CAMP-' + (++state.seq.campaign), name: c[0], segmentKey: c[1],
@@ -3017,7 +3440,7 @@
         results: c[2] === 'logged' ? {
           queued: audience.eligibleCount,
           leadsCreated: state.leads.filter(function (l) { return l.campaign === 'winter-festive'; }).length,
-          ordersAttributed: attributedLeads.length, revenueAttributed: revenue,
+          ordersAttributed: attributedLeads.length, revenueAttributed: revenue, grossOrderValueAttributed: revenue,
           note: 'Would-send log only — nothing was sent.'
         } : null,
         demo: true
@@ -3219,7 +3642,7 @@
       if (action === 'deliver' && ['in-transit', 'out-for-delivery', 'dispatched-demo'].indexOf(sh.status) === -1) {
         return fail('Only an in-transit shipment can be marked delivered (current: ' + sh.status + ').');
       }
-      var r = transitionOrder(state, order.id, orderAction);
+      var r = transitionOrder(state, order.id, orderAction, opts);
       if (!r.ok) return r;
       return { ok: true, shipment: sh, order: order };
     }
@@ -3232,15 +3655,23 @@
       if (reasons.indexOf(opts.reason) === -1) return fail('Choose an NDR reason.');
       if ((sh.ndrAttempts || 0) >= 3) return fail('NDR attempt limit reached for ' + sh.id + ' — initiate RTO or resolve the address first.');
       sh.status = 'ndr'; sh.ndrReason = opts.reason; sh.ndrAttempts = (sh.ndrAttempts || 0) + 1;
+      sh.ndrAt = state.today; sh.ndrAtIso = nowIsoOf(state, opts);
+      if (!Array.isArray(sh.ndrLog)) sh.ndrLog = [];
     } else if (action === 'reattempt') {
       if (sh.status !== 'ndr') return fail('Only an NDR shipment can be reattempted.');
       if ((sh.ndrAttempts || 0) >= 3) return fail('NDR attempt limit reached for ' + sh.id + ' — initiate RTO instead of another reattempt.');
-      sh.status = 'out-for-delivery';
+      sh.status = 'out-for-delivery'; sh.ndrReattemptAt = state.today;
     } else if (action === 'initiate_rto') {
       if (['ndr', 'in-transit', 'out-for-delivery'].indexOf(sh.status) === -1) return fail('RTO can only start for a dispatched, undelivered shipment.');
+      if (order.status !== 'shipped') return fail('RTO cannot start: order ' + order.id + ' is ' + order.status + ', not shipped.');
       sh.status = 'rto-initiated';
     } else if (action === 'receive_rto') {
       if (sh.status !== 'rto-initiated') return fail('Only an RTO-initiated shipment can be received back.');
+      // A delivered/collected order can never be RTO-received: that
+      // would restock goods the customer kept and erase collected cash.
+      if (order.status !== 'shipped') return fail('RTO cannot be received: order ' + order.id + ' is ' + order.status + ', not shipped.');
+      var rtoItemErr = validOrderItems(order);
+      if (rtoItemErr) return fail(rtoItemErr);
       aggregateItems(order.items).forEach(function (it) {
         addLedger(state, 'return_restock', it.productId, it.size, it.qty, sh.id,
           'RTO received back into stock (demo shipment)');
@@ -3291,20 +3722,10 @@
     return rows(function () { return true; });
   }
   function codRemittancePending(state) {
-    // Reconciles to financeSummary.codPendingCourier: COD orders shipped or
-    // delivered and not yet collected, listed per shipment.
-    return (state.shipments || []).map(function (sh) {
-      var order = findById(state.orders, sh.orderId);
-      return { shipment: sh, order: order };
-    }).filter(function (r) {
-      return r.order && r.order.paymentMethod === 'COD' &&
-        r.order.paymentStatus !== 'collected' && r.order.paymentStatus !== 'cancelled' &&
-        (r.order.status === 'shipped' || r.order.status === 'delivered') &&
-        !r.shipment.codRemittedDate;
-    }).map(function (r) {
-      r.amount = Math.max(0, r.order.total - (r.order.creditApplied || 0));
-      return r;
-    });
+    // Same rows financeSummary totals (codPendingRows): shipped COD
+    // without a shipment row, or with a premature codRemittedDate,
+    // still counts until the cash is actually collected.
+    return codPendingRows(state);
   }
   function fulfilmentSummary(state) {
     var tabs = {};
@@ -3457,7 +3878,7 @@
     return { total: pos.length, byStatus: byStatus,
       overdueIncoming: overdueIncoming.length, payableOrders: payablePos.length,
       actionCount: Object.keys(actionIds).length,
-      payableTotal: vendorPayables(state).reduce(function (n, v) { return n + v.payable; }, 0),
+      payableTotal: vendorPayables(state).reduce(function (n, v) { return n + Math.max(0, v.payable); }, 0),
       incomingUnits: Object.keys(incoming).reduce(function (n, k) { return n + incoming[k]; }, 0) };
   }
   function addVendor(state, input) {
@@ -3680,12 +4101,12 @@
 
   /* Data & Backup: real export of demo records, validated restore guard */
   var EXPORT_KINDS = {
-    orders: ['id', 'customerId', 'status', 'paymentMethod', 'paymentStatus', 'channel', 'total', 'creditApplied', 'createdAt', 'deliveredAt'],
+    orders: ['id', 'customerId', 'status', 'paymentMethod', 'paymentStatus', 'channel', 'total', 'creditApplied', 'codShortfall', 'assignedTo', 'createdAt', 'createdAtIso', 'deliveredAt'],
     customers: ['id', 'name', 'phone', 'city', 'consent', 'joined', 'leadSource'],
     products: ['id', 'slug', 'name', 'category', 'price', 'visible'],
-    payments: ['id', 'orderId', 'customerId', 'method', 'status', 'amount', 'at'],
+    payments: ['id', 'orderId', 'customerId', 'method', 'status', 'amount', 'at', 'refundedAt', 'refundMethod', 'refundRef'],
     returns: ['id', 'orderId', 'customerId', 'status', 'requestedAt', 'creditAmount'],
-    credits: ['id', 'customerId', 'returnId', 'amount', 'status'],
+    credits: ['id', 'customerId', 'returnId', 'amount', 'balance', 'redeemedAmount', 'expiresAt', 'status', 'at'],
     expenses: ['id', 'label', 'category', 'amount', 'at'],
     leads: ['id', 'name', 'phone', 'source', 'status', 'createdDate'],
     staff: ['id', 'name', 'email', 'roleKey', 'status', 'addedDate'],
@@ -3756,7 +4177,7 @@
     }
     add(1, 'Money at risk', 'Payment exceptions', c.paymentExceptions, 'finance', 'exceptions', 'Orders listed in Finance');
     add(1, 'Money at risk', 'COD cash pending', c.codRemittancePendingCount, 'shipping', 'cod',
-      '\u20B9' + c.codRemittancePendingAmount.toLocaleString('en-IN') + ' with courier/customer — reconciles to Finance');
+      '\u20B9' + c.codRemittancePendingAmount.toLocaleString('en-IN') + ' COD receivable pending (in transit / delivered uncollected) — reconciles to Finance');
     add(1, 'Money at risk', 'Vendor payables due', c.purchasePayableOrders, 'purchases', 'payable',
       '\u20B9' + c.vendorPayableTotal.toLocaleString('en-IN') + ' payable on sample purchase orders');
     add(2, 'Customer waiting', 'Support issues past response target', c.issuesBreached, 'support', 'breached', 'Open issues past their SLA date');
@@ -3773,6 +4194,638 @@
     add(5, 'Hygiene', 'Data export overdue', c.exportOverdue, 'backup', '', 'No recent export file recorded');
     rows.sort(function (a, b) { return a.rank - b.rank || b.count - a.count; });
     return rows;
+  }
+
+  /* ---------------- Lane 2 product: notifications, saved views, owner
+     digest, order guard, festival mode, Copilot action drafts ---------
+     All derived figures are computed from records at call time; nothing
+     here invents a number. Persisted preferences/drafts live inside
+     settings (savedViews, notificationReads, festival, copilotDrafts)
+     so no schema migration is needed; authorizeSettingsDiff is the
+     server-side role gate for those settings sub-objects. Copilot
+     drafts are proposals only: approval never executes anything. */
+
+  var SAVED_VIEW_FILTERS = {
+    orders: ['orderFilter'], returns: ['returnFilter'], leads: ['leadFilter'],
+    tasks: ['taskFilter'], shipping: ['shipTab'], support: ['issueFilter'],
+    inventory: ['invLowOnly', 'invConfirmOnly', 'invSearch'],
+    reviews: ['reviewFilter'], purchases: ['purchaseFilter'], inbox: ['inboxFilter']
+  };
+
+  function settingsOf(state) {
+    state.settings = state.settings || {};
+    return state.settings;
+  }
+  function phoneCore(v) {
+    var d = str(v).replace(/\D/g, '');
+    if (d.length === 12 && d.slice(0, 2) === '91') d = d.slice(2);
+    if (d.length === 11 && d.charAt(0) === '0') d = d.slice(1);
+    return d.length === 10 ? d : '';
+  }
+  function itemsSignature(order) {
+    return aggregateItems(order.items || []).map(function (it) {
+      return it.productId + '|' + String(it.size) + '|' + it.qty;
+    }).sort().join(';');
+  }
+
+  /* Deterministic order-review guard. Flags are rules over records, not
+     a probability score: every flag names its evidence. Address/phone
+     flags need unmasked records, so callers must not show them to
+     warehouse/viewer (their payload is PII-masked server-side). */
+  function orderGuard(state, orderOrId) {
+    var order = (orderOrId && typeof orderOrId === 'object')
+      ? orderOrId : findById(state.orders || [], orderOrId);
+    if (!order) return { orderId: str(orderOrId), level: 'unknown', flags: [] };
+    var flags = [];
+    function flag(code, severity, label, detail, evidence) {
+      flags.push({ code: code, severity: severity, label: label,
+        detail: detail, evidence: evidence || [order.id] });
+    }
+    var open = ['new', 'confirmed', 'packed'].indexOf(order.status) !== -1;
+    var customer = findById(state.customers || [], order.customerId);
+    var isCodOrder = order.paymentMethod === 'COD';
+    if (open) {
+      var address = capText(order.deliveryAddress, 300);
+      if (!address) {
+        flag('address_missing', isCodOrder ? 'high' : 'medium', 'No delivery address on record',
+          'Confirm the full delivery address before dispatch; none is stored on this order.');
+      } else {
+        if (address.length < 12) {
+          flag('address_short', 'medium', 'Delivery address looks incomplete',
+            'Stored address is under 12 characters; confirm house number, street and landmark.');
+        }
+        var pin = capText(order.deliveryPin, 10);
+        if (!pin) flag('pin_missing', 'medium', 'PIN code missing',
+          'No delivery PIN is stored; courier routing needs it.');
+        else if (!/^[1-9]\d{5}$/.test(pin)) flag('pin_invalid', 'high', 'PIN code invalid',
+          'Stored PIN is not a 6-digit Indian PIN; correct it before dispatch.');
+        if (!capText(order.deliveryCity, 80)) flag('city_missing', 'low', 'Delivery city missing',
+          'No delivery city is stored on this order.');
+      }
+      var phone = phoneCore(order.customerPhone || (customer && customer.phone));
+      if (!phone) {
+        flag('phone_invalid', 'high', 'Customer phone missing or invalid',
+          'No valid 10-digit phone is on record; delivery/COD confirmation will fail.');
+      } else {
+        var dupCustomer = (state.customers || []).filter(function (c) {
+          return c.id !== order.customerId && phoneCore(c.phone) === phone;
+        })[0];
+        if (dupCustomer) flag('duplicate_customer_phone', 'low', 'Same phone on another customer record',
+          'Phone also appears on customer ' + dupCustomer.id + '; check for a duplicate customer record.',
+          [order.id, dupCustomer.id]);
+      }
+      if (isCodOrder && !order.codVerified) {
+        flag('cod_unverified', 'medium', 'COD not verified',
+          'Verify this COD order with the customer before dispatch.');
+      }
+    }
+    if (order.status !== 'cancelled') {
+      var sig = itemsSignature(order);
+      var phone2 = phoneCore(order.customerPhone || (customer && customer.phone));
+      var dup = (state.orders || []).filter(function (o) {
+        if (o.id === order.id || o.status === 'cancelled') return false;
+        var samePerson = o.customerId === order.customerId ||
+          (phone2 && phoneCore(o.customerPhone) === phone2);
+        if (!samePerson || itemsSignature(o) !== sig) return false;
+        var gap = daysBetween(order.createdAt, o.createdAt);
+        return gap !== null && Math.abs(gap) <= 1;
+      })[0];
+      if (dup) flag('possible_duplicate_order', 'high', 'Possible duplicate order',
+        'Same customer, same items as ' + dup.id + ' within one day; confirm before packing both.',
+        [order.id, dup.id]);
+    }
+    var customerOrderIds = {};
+    (state.orders || []).forEach(function (o) {
+      if (o.customerId === order.customerId && o.id !== order.id) customerOrderIds[o.id] = true;
+    });
+    var priorRto = (state.shipments || []).filter(function (sh) {
+      return customerOrderIds[sh.orderId] &&
+        (sh.status === 'rto-initiated' || sh.status === 'rto-received');
+    })[0];
+    if (priorRto && open) flag('prior_rto', 'high', 'Customer has a prior RTO',
+      'Shipment ' + priorRto.id + ' for this customer returned to origin; verify address and intent first.',
+      [order.id, priorRto.id]);
+    var priorNdr = (state.shipments || []).filter(function (sh) {
+      return customerOrderIds[sh.orderId] && (sh.ndrAttempts || 0) >= 2;
+    })[0];
+    if (priorNdr && open && !priorRto) flag('prior_ndr', 'medium', 'Customer had repeated failed deliveries',
+      'Shipment ' + priorNdr.id + ' had ' + priorNdr.ndrAttempts + ' failed delivery attempts.',
+      [order.id, priorNdr.id]);
+    var level = flags.some(function (f) { return f.severity === 'high'; }) ? 'high'
+      : flags.some(function (f) { return f.severity === 'medium'; }) ? 'medium'
+      : flags.length ? 'low' : 'clear';
+    return { orderId: order.id, level: level, flags: flags };
+  }
+
+  /* Notification Centre: derived live from records (no stored copies,
+     no external send). Read state is per user in settings. */
+  function notificationCentre(state, opts) {
+    opts = opts || {};
+    var roleKey = opts.roleKey || null;
+    var allowed = roleKey ? modulesForRole(roleKey) : null;
+    var reads = ((state.settings || {}).notificationReads || {})[opts.userName] || {};
+    var items = [];
+    function add(kind, severity, title, detail, module, refId, at, record) {
+      if (allowed && allowed.indexOf(module) === -1) return;
+      var id = kind + ':' + refId;
+      items.push({ id: id, kind: kind, severity: severity, title: title,
+        detail: detail, module: module, refId: refId, at: at || null,
+        demo: !!(record && record.demo), read: !!reads[id] });
+    }
+    (state.orders || []).forEach(function (o) {
+      if (o.status !== 'new') return;
+      var age = daysBetween(o.createdAt, state.today);
+      add('order_new', age !== null && age >= 2 ? 'high' : 'medium',
+        'New order ' + o.id + ' to confirm',
+        o.paymentMethod + ' · ₹' + (o.total || 0) + (age !== null && age > 0 ? ' · ' + age + ' day(s) old' : ''),
+        'orders', o.id, o.createdAt, o);
+    });
+    paymentExceptionOrders(state).forEach(function (o) {
+      add('payment_exception', 'high', 'Payment exception on ' + o.id,
+        o.paymentMethod + ' · ' + o.paymentStatus + ' · Rs ' + (o.total || 0),
+        'finance', o.id, o.createdAt, o);
+    });
+    (state.payments || []).forEach(function (p) {
+      if (p.status !== 'refund_pending') return;
+      add('refund_pending', 'high', 'Refund pending for ' + p.orderId,
+        '₹' + (p.amount || 0) + ' refund is recorded as pending payout.',
+        'finance', p.id, p.at || p.date, p);
+    });
+    (state.returns || []).forEach(function (r) {
+      if (r.status !== 'pending_inspection') return;
+      var age = daysBetween(r.requestedAt, state.today);
+      add('return_pending', age !== null && age > 2 ? 'high' : 'medium',
+        'Return ' + r.id + ' pending inspection',
+        'Order ' + r.orderId + (age !== null && age > 2 ? ' · overdue by ' + (age - 2) + ' day(s)' : ''),
+        'returns', r.id, r.requestedAt, r);
+    });
+    (state.shipments || []).forEach(function (sh) {
+      if (sh.status === 'ndr') add('shipment_ndr', 'high',
+        'Failed delivery (NDR) ' + sh.id,
+        'Order ' + sh.orderId + ' · ' + (sh.ndrReason || 'reason not recorded') +
+          ' · attempts ' + (sh.ndrAttempts || 0), 'shipping', sh.id, sh.dispatchedDate, sh);
+      if (sh.status === 'rto-initiated') add('shipment_rto', 'medium',
+        'RTO in progress ' + sh.id, 'Order ' + sh.orderId + ' is returning to origin.',
+        'shipping', sh.id, sh.dispatchedDate, sh);
+    });
+    (state.chats || []).forEach(function (c) {
+      if ((c.unread || 0) > 0) add('chat_unread', 'medium',
+        c.unread + ' unread message(s)', 'Conversation ' + c.id + ' has unread messages.',
+        'inbox', c.id, null, c);
+    });
+    var leadSeen = {};
+    staleLeads(state).concat(leadFollowUpsDue(state)).forEach(function (l) {
+      if (leadSeen[l.id]) return;
+      leadSeen[l.id] = true;
+      add('lead_action', 'medium', 'Lead ' + l.id + ' needs action',
+        'Status ' + l.status + ' · source ' + (l.source || 'unknown'),
+        'leads', l.id, l.createdDate, l);
+    });
+    (state.tasks || []).forEach(function (t) {
+      if (!t.done && t.due && daysBetween(t.due, state.today) > 0) {
+        add('task_overdue', 'medium', 'Overdue task: ' + capText(t.title, 80),
+          'Due ' + t.due + '.', 'tasks', t.id, t.due, t);
+      }
+    });
+    var health = stockHealth(state);
+    if (health.out + health.low > 0) {
+      add('low_stock', health.out > 0 ? 'high' : 'medium', 'Stock needs attention',
+        health.out + ' product(s) with a size out of stock, ' + health.low + ' low (1-2).',
+        'inventory', 'stock-health', state.today, null);
+    }
+    if (roleKey !== 'warehouse' && roleKey !== 'viewer') {
+      (state.orders || []).forEach(function (o) {
+        if (['new', 'confirmed', 'packed'].indexOf(o.status) === -1) return;
+        var g = orderGuard(state, o);
+        if (g.level === 'high') add('order_guard', 'high',
+          'Order guard: ' + o.id + ' needs review',
+          g.flags.filter(function (f) { return f.severity === 'high'; })
+            .map(function (f) { return f.label; }).join('; '),
+          'orders', o.id, o.createdAt, o);
+      });
+    }
+    var fest = festivalStatus(state);
+    if (fest.state === 'capacity-reached' || fest.state === 'cutoff-passed') {
+      add('festival', 'medium', 'Festival mode: ' + fest.state.replace(/-/g, ' '),
+        fest.banner, 'action', 'festival', state.today, null);
+    }
+    var sevRank = { high: 0, medium: 1, low: 2 };
+    items.sort(function (a, b) {
+      return sevRank[a.severity] - sevRank[b.severity] ||
+        String(b.at || '').localeCompare(String(a.at || '')) ||
+        a.id.localeCompare(b.id);
+    });
+    var capped = items.slice(0, 100);
+    return { items: capped, totalCount: items.length,
+      unreadCount: capped.filter(function (i) { return !i.read; }).length,
+      generatedAt: state.today,
+      basis: 'Computed from current records. Nothing is sent externally.' };
+  }
+  function markNotificationsRead(state, userName, ids) {
+    var name = capText(userName, 80);
+    if (!name) return fail('User name is required.');
+    if (!Array.isArray(ids) || !ids.length) return fail('No notifications selected.');
+    var s = settingsOf(state);
+    s.notificationReads = s.notificationReads || {};
+    var mine = s.notificationReads[name] || {};
+    ids.slice(0, 200).forEach(function (id) { mine[capText(id, 120)] = state.today; });
+    var keys = Object.keys(mine);
+    if (keys.length > 500) {
+      keys.sort(function (a, b) { return String(mine[a]).localeCompare(String(mine[b])); });
+      keys.slice(0, keys.length - 500).forEach(function (k) { delete mine[k]; });
+    }
+    s.notificationReads[name] = mine;
+    return { ok: true, readCount: Object.keys(mine).length };
+  }
+
+  /* Owner exception digest: computed sections with evidence refs.
+     Returns null for non-owners so the UI cannot render it by mistake;
+     the server also strips finance for low roles. */
+  function ownerExceptionDigest(state, roleKey) {
+    if (roleKey !== 'owner') return null;
+    var sections = [];
+    function section(key, title, rows, amount, module, detail) {
+      if (!rows.length) return;
+      sections.push({ key: key, title: title, count: rows.length,
+        amount: amount == null ? null : amount, module: module, detail: detail,
+        evidence: rows.slice(0, 5).map(function (r) {
+          return { label: r.id, module: module, refId: r.id, demo: !!r.demo };
+        }) });
+    }
+    var exceptions = paymentExceptionOrders(state);
+    section('payment_exceptions', 'Payment exceptions', exceptions,
+      exceptions.reduce(function (n, o) { return n + (o.total || 0); }, 0),
+      'finance', 'Order value at risk; not collected cash.');
+    var refunds = (state.payments || []).filter(function (p) { return p.status === 'refund_pending'; });
+    section('refunds_pending', 'Refunds pending payout', refunds,
+      refunds.reduce(function (n, p) { return n + (p.amount || 0); }, 0),
+      'finance', 'Recorded as pending; payout not yet recorded.');
+    var codRows = codPendingRows(state);
+    section('cod_pending', 'COD receivable pending',
+      codRows.map(function (r) { return { id: r.order.id, demo: r.order.demo }; }),
+      codRows.reduce(function (n, r) { return n + (r.amount || 0); }, 0),
+      'shipping', 'In transit / delivered uncollected; reconciles to Finance.');
+    var stuckNew = (state.orders || []).filter(function (o) {
+      var age = daysBetween(o.createdAt, state.today);
+      return o.status === 'new' && age !== null && age >= 1;
+    });
+    section('stuck_new_orders', 'New orders waiting 1+ day', stuckNew, null,
+      'orders', 'Unconfirmed orders age into cancellations and RTO risk.');
+    var ndr = (state.shipments || []).filter(function (sh) {
+      return sh.status === 'ndr' || sh.status === 'rto-initiated';
+    });
+    section('ndr_rto', 'Failed deliveries / RTO', ndr, null,
+      'shipping', 'Needs reattempt, address fix, or RTO receipt.');
+    var overdueReturns = (state.returns || []).filter(function (r) {
+      var age = daysBetween(r.requestedAt, state.today);
+      return r.status === 'pending_inspection' && age !== null && age > 2;
+    });
+    section('overdue_returns', 'Returns inspection overdue', overdueReturns, null,
+      'returns', 'Pending inspection for more than 2 days.');
+    var guardHigh = (state.orders || []).filter(function (o) {
+      return ['new', 'confirmed', 'packed'].indexOf(o.status) !== -1 &&
+        orderGuard(state, o).level === 'high';
+    });
+    section('order_guard', 'Orders flagged by address/duplicate/RTO guard', guardHigh, null,
+      'orders', 'Deterministic record checks; review before dispatch.');
+    var health = stockHealth(state);
+    if (health.out + health.low > 0) {
+      sections.push({ key: 'stock', title: 'Out / low stock products',
+        count: health.out + health.low, amount: null, module: 'inventory',
+        detail: health.out + ' out of stock (a size at zero), ' + health.low + ' low (1-2).',
+        evidence: (health.lowest || []).slice(0, 5).map(function (r) {
+          return { label: r.name || r.productId, module: 'inventory', refId: r.productId };
+        }) });
+    }
+    var leadSeen = {}, leads = [];
+    staleLeads(state).concat(leadFollowUpsDue(state)).forEach(function (l) {
+      if (!leadSeen[l.id]) { leadSeen[l.id] = true; leads.push(l); }
+    });
+    section('leads_action', 'Leads needing action', leads, null,
+      'leads', 'Stale new leads plus follow-ups due.');
+    var overdueTasks = (state.tasks || []).filter(function (t) {
+      return !t.done && t.due && daysBetween(t.due, state.today) > 0;
+    });
+    section('overdue_tasks', 'Overdue tasks', overdueTasks, null,
+      'tasks', 'Open tasks past their due date.');
+    var drafts = ((state.settings || {}).copilotDrafts || [])
+      .filter(function (d) { return d.status === 'draft'; });
+    section('copilot_drafts', 'Copilot action drafts awaiting your approval', drafts, null,
+      'copilot', 'Drafts never execute on their own; approval only records your decision.');
+    return { generatedAt: state.today, sections: sections,
+      basis: 'Computed from current records. Sections can overlap; amounts are labelled per section.' };
+  }
+
+  /* Festival mode basics: an internal admin banner with honest states.
+     It does not publish to the storefront and does not block orders. */
+  function festivalStatus(state) {
+    var f = (state.settings || {}).festival || {};
+    var base = { enabled: !!f.enabled, name: capText(f.name, 80),
+      startsDate: f.startsDate || null, cutoffDate: f.cutoffDate || null,
+      capacityOrders: Number.isInteger(f.capacityOrders) ? f.capacityOrders : null,
+      ordersInWindow: 0, state: 'off', banner: '' };
+    if (!f.enabled) return base;
+    var from = f.startsDate || state.today;
+    base.ordersInWindow = (state.orders || []).filter(function (o) {
+      var d = String(o.createdAt || '').slice(0, 10);
+      return o.status !== 'cancelled' && d >= from &&
+        (!f.cutoffDate || d <= f.cutoffDate);
+    }).length;
+    if (f.cutoffDate && state.today > f.cutoffDate) base.state = 'cutoff-passed';
+    else if (base.capacityOrders && base.ordersInWindow >= base.capacityOrders) base.state = 'capacity-reached';
+    else if (base.capacityOrders && base.ordersInWindow >= Math.ceil(base.capacityOrders * 0.8)) base.state = 'near-capacity';
+    else base.state = 'open';
+    base.banner = (base.name || 'Festival mode') + ': ' + base.state.replace(/-/g, ' ') +
+      ' · ' + base.ordersInWindow + ' order(s) since ' + from +
+      (base.capacityOrders ? ' of ' + base.capacityOrders + ' capacity' : ' · capacity not set') +
+      (f.cutoffDate ? ' · cutoff ' + f.cutoffDate : ' · no cutoff date set') +
+      '. Internal banner only — not published to the storefront and orders are not blocked.';
+    return base;
+  }
+  function updateFestival(state, input) {
+    input = input || {};
+    var enabled = !!input.enabled;
+    var name = capText(input.name, 80);
+    if (enabled && !name) return fail('Festival name is required when festival mode is on.');
+    var starts = capText(input.startsDate, 10) || null;
+    var cutoff = capText(input.cutoffDate, 10) || null;
+    if (starts && dayNum(starts) === null) return fail('Festival start date is not a valid date.');
+    if (cutoff && dayNum(cutoff) === null) return fail('Festival cutoff date is not a valid date.');
+    if (starts && cutoff && cutoff < starts) return fail('Festival cutoff cannot be before the start date.');
+    var capacity = null;
+    if (input.capacityOrders != null && input.capacityOrders !== '') {
+      capacity = Number(input.capacityOrders);
+      if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100000) {
+        return fail('Festival capacity must be a whole number of orders between 1 and 100000, or blank.');
+      }
+    }
+    var s = settingsOf(state);
+    s.festival = { enabled: enabled, name: name, startsDate: starts,
+      cutoffDate: cutoff, capacityOrders: capacity };
+    audit(state, 'festival_updated', 'settings',
+      enabled ? 'Festival mode on: ' + name : 'Festival mode off');
+    return { ok: true, festival: s.festival, status: festivalStatus(state) };
+  }
+
+  /* Saved views: named filter sets per module, persisted in settings. */
+  function cleanSavedFilters(module, filters) {
+    var allow = SAVED_VIEW_FILTERS[module];
+    if (!allow) return null;
+    var out = {};
+    allow.forEach(function (k) {
+      var v = (filters || {})[k];
+      if (typeof v === 'boolean') out[k] = v;
+      else if (v != null) out[k] = capText(v, 80);
+    });
+    return out;
+  }
+  function listSavedViews(state, module) {
+    return (((state.settings || {}).savedViews) || []).filter(function (v) {
+      return !module || v.module === module;
+    });
+  }
+  function saveSavedView(state, input) {
+    input = input || {};
+    var name = capText(input.name, 60);
+    if (!name) return fail('Saved view name is required.');
+    var filters = cleanSavedFilters(input.module, input.filters);
+    if (!filters) return fail('Saved views are not available for module: ' + str(input.module));
+    var createdBy = capText(input.createdBy, 80);
+    if (!createdBy) return fail('Saved view owner is required.');
+    var s = settingsOf(state);
+    s.savedViews = s.savedViews || [];
+    if (s.savedViews.length >= 50) return fail('Saved view limit reached (50). Delete one first.');
+    var view = { id: 'VIEW-' + state.today.replace(/-/g, '') + '-' +
+        (s.savedViews.length + 1) + '-' + Math.abs(name.split('').reduce(function (n, ch) {
+          return (n * 31 + ch.charCodeAt(0)) | 0;
+        }, 7)),
+      name: name, module: input.module, filters: filters,
+      createdBy: createdBy, createdAt: state.today };
+    if (s.savedViews.some(function (v) { return v.id === view.id; })) {
+      view.id += '-' + s.savedViews.filter(function (v) { return v.module === input.module; }).length;
+    }
+    s.savedViews.push(view);
+    audit(state, 'saved_view_created', view.id, name + ' (' + input.module + ')');
+    return { ok: true, view: view };
+  }
+  function deleteSavedView(state, viewId, actor, roleKey) {
+    var s = settingsOf(state);
+    var view = findById(s.savedViews || [], viewId);
+    if (!view) return fail('Saved view not found: ' + str(viewId));
+    if (roleKey !== 'owner' && roleKey !== 'manager' && view.createdBy !== capText(actor, 80)) {
+      return fail('You can only delete your own saved views.');
+    }
+    s.savedViews = s.savedViews.filter(function (v) { return v.id !== viewId; });
+    audit(state, 'saved_view_deleted', viewId, view.name + ' (' + view.module + ')');
+    return { ok: true, view: view };
+  }
+
+  /* Copilot action drafts: deterministic proposals from records.
+     Approval records the owner decision only — it never executes. */
+  function generateCopilotDrafts(state, input) {
+    input = input || {};
+    var createdBy = capText(input.createdBy, 80);
+    if (!createdBy) return fail('Draft creator is required.');
+    var s = settingsOf(state);
+    s.copilotDrafts = s.copilotDrafts || [];
+    var openKeys = {};
+    s.copilotDrafts.forEach(function (d) {
+      if (d.status === 'draft') openKeys[d.sourceKey] = true;
+    });
+    var created = [];
+    function propose(sourceKey, title, body, evidence) {
+      if (openKeys[sourceKey] || created.length >= 20) return;
+      var draft = { id: 'DRAFT-' + state.today.replace(/-/g, '') + '-' +
+          (s.copilotDrafts.length + created.length + 1),
+        sourceKey: sourceKey, title: capText(title, 120), body: capText(body, 600),
+        evidence: evidence, status: 'draft', createdBy: createdBy,
+        createdAt: state.today, decidedBy: null, decidedAt: null };
+      created.push(draft);
+      openKeys[sourceKey] = true;
+    }
+    (state.orders || []).forEach(function (o) {
+      if (o.paymentMethod === 'COD' && !o.codVerified &&
+          ['new', 'confirmed', 'packed'].indexOf(o.status) !== -1) {
+        propose('cod_verify:' + o.id, 'Verify COD for ' + o.id,
+          'Contact the customer to confirm delivery address and COD amount ₹' +
+            (o.total || 0) + ' before dispatch. Approving this draft does not contact ' +
+            'the customer or change the order — do it in Orders.',
+          [{ label: o.id, module: 'orders', refId: o.id }]);
+      }
+    });
+    (state.shipments || []).forEach(function (sh) {
+      if (sh.status === 'ndr') {
+        propose('ndr_followup:' + sh.id, 'Follow up failed delivery ' + sh.id,
+          'Order ' + sh.orderId + ' failed delivery (' + (sh.ndrReason || 'reason not recorded') +
+            ', attempts ' + (sh.ndrAttempts || 0) + '). Decide reattempt, address fix or RTO in Shipping.',
+          [{ label: sh.id, module: 'shipping', refId: sh.id }]);
+      }
+    });
+    (state.payments || []).forEach(function (p) {
+      if (p.status === 'refund_pending') {
+        propose('refund_payout:' + p.id, 'Record refund payout for ' + p.orderId,
+          '₹' + (p.amount || 0) + ' refund is pending payout. Pay it outside the OS, ' +
+            'then record it in Finance. Approval alone moves no money.',
+          [{ label: p.id, module: 'finance', refId: p.id }]);
+      }
+    });
+    (state.returns || []).forEach(function (r) {
+      var age = daysBetween(r.requestedAt, state.today);
+      if (r.status === 'pending_inspection' && age !== null && age > 2) {
+        propose('return_inspect:' + r.id, 'Inspect overdue return ' + r.id,
+          'Return for order ' + r.orderId + ' has waited ' + age +
+            ' day(s) for inspection. Decide it in Returns & Exchange.',
+          [{ label: r.id, module: 'returns', refId: r.id }]);
+      }
+    });
+    var health = stockHealth(state);
+    if (health.out > 0) {
+      propose('stock_review:' + state.today, 'Review out-of-stock sizes',
+        health.out + ' product(s) have a size at zero available. Check Inventory ' +
+          'and Purchases before promising these sizes to customers.',
+        [{ label: 'Inventory', module: 'inventory', refId: 'stock-health' }]);
+    }
+    created.forEach(function (d) { s.copilotDrafts.push(d); });
+    if (created.length) {
+      audit(state, 'copilot_drafts_generated', 'copilot',
+        created.length + ' action draft(s) proposed from records; owner approval required');
+    }
+    return { ok: true, created: created, createdCount: created.length,
+      openCount: s.copilotDrafts.filter(function (d) { return d.status === 'draft'; }).length };
+  }
+  function decideCopilotDraft(state, draftId, decision, actor, roleKey) {
+    if (roleKey !== 'owner') return fail('Only the owner can approve or reject Copilot drafts.');
+    if (decision !== 'approved' && decision !== 'rejected') {
+      return fail('Decision must be approved or rejected.');
+    }
+    var s = settingsOf(state);
+    var draft = findById(s.copilotDrafts || [], draftId);
+    if (!draft) return fail('Copilot draft not found: ' + str(draftId));
+    if (draft.status !== 'draft') return fail('Draft ' + draftId + ' is already ' + draft.status + '.');
+    draft.status = decision;
+    draft.decidedBy = capText(actor, 80) || 'Owner';
+    draft.decidedAt = state.today;
+    audit(state, 'copilot_draft_' + decision, draft.id,
+      draft.title + ' — decision recorded; nothing was executed automatically');
+    return { ok: true, draft: draft, executed: false };
+  }
+
+  /* Server role gate for settings diffs (whole-state PUT). Owner: any.
+     Manager: any except deciding/deleting Copilot drafts. Low roles:
+     only own saved views, own notification reads, and appending own
+     new Copilot drafts. Returns an error string or null. */
+  function authorizeSettingsDiff(current, incoming, role, userName) {
+    var cur = current || {}, inc = incoming || {};
+    if (role === 'owner') return null;
+    if (role === 'viewer') {
+      return JSON.stringify(cur) === JSON.stringify(inc)
+        ? null : 'Viewer accounts are read-only.';
+    }
+    var curDrafts = {}, incDrafts = {};
+    (cur.copilotDrafts || []).forEach(function (d) { curDrafts[d.id] = d; });
+    (inc.copilotDrafts || []).forEach(function (d) { incDrafts[d.id] = d; });
+    var draftIds = Object.keys(curDrafts);
+    for (var i = 0; i < draftIds.length; i++) {
+      var before = curDrafts[draftIds[i]], after = incDrafts[draftIds[i]];
+      if (!after) return 'Copilot drafts cannot be deleted by your role.';
+      if (before.status !== after.status || before.decidedBy !== after.decidedBy ||
+          before.decidedAt !== after.decidedAt) {
+        return 'Only the owner can approve or reject Copilot drafts.';
+      }
+      if (role !== 'manager' && JSON.stringify(before) !== JSON.stringify(after)) {
+        return 'Your role cannot change existing Copilot drafts.';
+      }
+    }
+    if (role === 'manager') return null;
+    var allowedKeys = { savedViews: true, notificationReads: true, copilotDrafts: true };
+    var keys = {};
+    Object.keys(cur).forEach(function (k) { keys[k] = true; });
+    Object.keys(inc).forEach(function (k) { keys[k] = true; });
+    var keyList = Object.keys(keys);
+    for (var j = 0; j < keyList.length; j++) {
+      var k = keyList[j];
+      if (!allowedKeys[k] &&
+          JSON.stringify(cur[k] == null ? null : cur[k]) !==
+          JSON.stringify(inc[k] == null ? null : inc[k])) {
+        return 'Your role cannot change settings.' + k + '.';
+      }
+    }
+    var curViews = {}, incViews = {};
+    (cur.savedViews || []).forEach(function (v) { curViews[v.id] = v; });
+    (inc.savedViews || []).forEach(function (v) { incViews[v.id] = v; });
+    var viewIds = Object.keys(curViews);
+    for (var a = 0; a < viewIds.length; a++) {
+      var bv = curViews[viewIds[a]], av = incViews[viewIds[a]];
+      if (!av && bv.createdBy !== userName) return 'You can only delete your own saved views.';
+      if (av && JSON.stringify(bv) !== JSON.stringify(av)) {
+        return 'Saved views cannot be edited; delete and save a new one.';
+      }
+    }
+    var newViewIds = Object.keys(incViews);
+    for (var b = 0; b < newViewIds.length; b++) {
+      var nv = incViews[newViewIds[b]];
+      if (!curViews[newViewIds[b]] && nv.createdBy !== userName) {
+        return 'Saved views must be created under your own name.';
+      }
+    }
+    var curReads = cur.notificationReads || {}, incReads = inc.notificationReads || {};
+    var readKeys = {};
+    Object.keys(curReads).forEach(function (k2) { readKeys[k2] = true; });
+    Object.keys(incReads).forEach(function (k2) { readKeys[k2] = true; });
+    var readList = Object.keys(readKeys);
+    for (var c = 0; c < readList.length; c++) {
+      if (readList[c] !== userName &&
+          JSON.stringify(curReads[readList[c]] || null) !==
+          JSON.stringify(incReads[readList[c]] || null)) {
+        return 'You can only change your own notification read state.';
+      }
+    }
+    var incDraftIds = Object.keys(incDrafts);
+    for (var d = 0; d < incDraftIds.length; d++) {
+      var nd = incDrafts[incDraftIds[d]];
+      if (!curDrafts[incDraftIds[d]] &&
+          (nd.status !== 'draft' || nd.createdBy !== userName || nd.decidedBy)) {
+        return 'New Copilot drafts must start as your own unapproved draft.';
+      }
+    }
+    return null;
+  }
+  function validateSettingsExtras(s, bad) {
+    var st = s.settings || {};
+    if (st.savedViews != null) {
+      if (!Array.isArray(st.savedViews) || st.savedViews.length > 50) bad('settings.savedViews invalid');
+      else st.savedViews.forEach(function (v) {
+        if (!v || !v.id || !SAVED_VIEW_FILTERS[v.module] || !v.name || !v.createdBy) {
+          bad('settings.savedViews entry invalid');
+        }
+      });
+    }
+    if (st.notificationReads != null &&
+        (typeof st.notificationReads !== 'object' || Array.isArray(st.notificationReads))) {
+      bad('settings.notificationReads invalid');
+    }
+    if (st.festival != null) {
+      var f = st.festival;
+      if (!f || typeof f !== 'object' || Array.isArray(f)) bad('settings.festival invalid');
+      else {
+        if (f.startsDate && dayNum(f.startsDate) === null) bad('settings.festival.startsDate invalid');
+        if (f.cutoffDate && dayNum(f.cutoffDate) === null) bad('settings.festival.cutoffDate invalid');
+        if (f.capacityOrders != null &&
+            (!Number.isInteger(f.capacityOrders) || f.capacityOrders < 1)) {
+          bad('settings.festival.capacityOrders invalid');
+        }
+      }
+    }
+    if (st.copilotDrafts != null) {
+      if (!Array.isArray(st.copilotDrafts) || st.copilotDrafts.length > 500) {
+        bad('settings.copilotDrafts invalid');
+      } else st.copilotDrafts.forEach(function (d) {
+        if (!d || !d.id || !d.title ||
+            ['draft', 'approved', 'rejected'].indexOf(d.status) === -1) {
+          bad('settings.copilotDrafts entry invalid');
+        }
+      });
+    }
   }
 
   function seedDepartments(state, catalogue) {
@@ -3893,10 +4946,25 @@
       'staff', 'shipments', 'sitePages', 'siteBanners', 'vendors', 'purchaseOrders', 'backupLog'];
     arrays.forEach(function (k) { if (!Array.isArray(s[k])) bad(k + ' is not an array'); });
     if (errors.length) return { ok: false, errors: errors };
+    // Torn/partial writes and hand-edited payloads can carry null or
+    // primitive records. Reject them as data errors — validateState
+    // must never throw (a throw becomes a 500, not a clean 422).
+    arrays.concat(['dayCloses']).forEach(function (k) {
+      if (!Array.isArray(s[k])) return;
+      s[k].forEach(function (r, i) {
+        if (!r || typeof r !== 'object' || Array.isArray(r)) {
+          bad(k + '[' + i + '] is not a record object');
+        }
+      });
+    });
+    if (errors.length) return { ok: false, errors: errors };
     if (!s.products.length) bad('products is empty');
     if (!s.settings || typeof s.settings !== 'object' || Array.isArray(s.settings)) bad('settings missing');
     else if (!Number.isInteger(s.settings.exchangeDays) || s.settings.exchangeDays < 0 || s.settings.exchangeDays > 365) {
       bad('settings.exchangeDays invalid');
+    }
+    if (s.settings && typeof s.settings === 'object' && !Array.isArray(s.settings)) {
+      validateSettingsExtras(s, bad);
     }
     if (!s.seq || typeof s.seq !== 'object') bad('seq missing');
     else ['order', 'return', 'payment', 'credit', 'ledger', 'chat', 'task', 'expense',
@@ -3935,6 +5003,14 @@
     s.customers.forEach(function (c) {
       if (c.segment != null || c.segments != null) bad('customer ' + c.id + ' stores a segment label');
     });
+    ['orders', 'tasks', 'returns', 'issues', 'leads', 'shipments'].forEach(function (coll) {
+      (s[coll] || []).forEach(function (r) {
+        if (r.assignedTo != null && typeof r.assignedTo !== 'string') bad(coll + ' ' + r.id + ' assignedTo invalid');
+        ['createdAtIso', 'statusChangedAtIso', 'assignedAtIso'].forEach(function (f) {
+          if (r[f] != null && !validIsoTimestamp(r[f])) bad(coll + ' ' + r.id + ' ' + f + ' invalid');
+        });
+      });
+    });
     s.products.forEach(function (p) {
       if (!Array.isArray(p.sizes)) bad('product ' + p.id + ' sizes invalid');
       if (!isFinite(p.price) || p.price <= 0) bad('product ' + p.id + ' price invalid');
@@ -3961,6 +5037,32 @@
       if (!err && o.total !== itemsTotal(o.items)) bad('order ' + o.id + ' total does not match items');
       if (o.status === 'delivered' && !o.deliveredAt) bad('order ' + o.id + ' delivered without deliveredAt');
       if ((o.creditApplied || 0) < 0 || (o.creditApplied || 0) > o.total) bad('order ' + o.id + ' creditApplied invalid');
+      // Status x payment-method x payment-status matrix: the only
+      // combinations core transitions can produce. Anything else is a
+      // tampered/torn record (e.g. shipped unpaid prepaid, COD marked
+      // refund_pending, cancelled order still 'paid' with cash counted
+      // and no refund reserve).
+      if (o.paymentMethod === 'COD') {
+        if (['pending_cod', 'collected', 'cancelled'].indexOf(o.paymentStatus) === -1) {
+          bad('order ' + o.id + ' COD paymentStatus ' + o.paymentStatus + ' invalid');
+        }
+      } else if (o.paymentMethod === 'Prepaid') {
+        if (['pending', 'paid', 'failed', 'refund_pending', 'cancelled'].indexOf(o.paymentStatus) === -1) {
+          bad('order ' + o.id + ' prepaid paymentStatus ' + o.paymentStatus + ' invalid');
+        }
+        if (['shipped', 'delivered'].indexOf(o.status) !== -1 && o.paymentStatus !== 'paid') {
+          bad('order ' + o.id + ' dispatched/delivered prepaid is not paid');
+        }
+      } else {
+        bad('order ' + o.id + ' paymentMethod invalid');
+      }
+      if (o.status === 'cancelled' &&
+          ['cancelled', 'refund_pending'].indexOf(o.paymentStatus) === -1) {
+        bad('order ' + o.id + ' cancelled but payment is ' + o.paymentStatus);
+      }
+      if (o.paymentStatus === 'refund_pending' && o.status !== 'cancelled') {
+        bad('order ' + o.id + ' refund_pending but order is ' + o.status);
+      }
     });
     var LEDGER_TYPES = ['receiving', 'reservation', 'release', 'sale', 'return_restock', 'damage',
       'quarantine', 'return_quarantine', 'release_quarantine', 'adjustment_in', 'adjustment_out'];
@@ -3977,6 +5079,61 @@
       if (po2 && pay.amount > po2.total) bad('payment ' + pay.id + ' exceeds order total');
       if (po2 && pay.status === 'paid' && po2.paymentStatus !== 'paid' && po2.paymentStatus !== 'refund_pending' && po2.status !== 'cancelled') bad('payment ' + pay.id + ' paid but order is ' + po2.paymentStatus);
     });
+    // Payment aggregates per order: individual payments each <= total
+    // is not enough — two full payments double-count cash, refunds can
+    // exceed cash taken, and 'collected'/'paid' must reconcile to the
+    // payment ledger (zero-collection with shortfall is the one
+    // legitimate no-payment collected state).
+    var orderByIdV = {};
+    s.orders.forEach(function (o) { orderByIdV[o.id] = o; });
+    s.orders.forEach(function (o) {
+      var cashIn = 0, refunds = 0, collectedSum = 0, paidSum = 0;
+      s.payments.forEach(function (pay) {
+        if (pay.orderId !== o.id || !isFinite(pay.amount)) return;
+        if (pay.method === 'Prepaid' && pay.status === 'paid') { cashIn += pay.amount; paidSum += pay.amount; }
+        if (pay.method === 'COD' && pay.status === 'collected') { cashIn += pay.amount; collectedSum += pay.amount; }
+        if (pay.status === 'refund_pending' || pay.status === 'refunded') refunds += pay.amount;
+        if (pay.customerId && pay.customerId !== o.customerId) {
+          bad('payment ' + pay.id + ' customer does not match order ' + o.id);
+        }
+      });
+      // Credit originally applied = still applied + since restored
+      // (cancel/return). Cash due was always total minus that sum.
+      var cashCap = Math.max(0, (o.total || 0) -
+        (o.creditApplied || 0) - (o.creditRestored || 0));
+      if (cashIn > cashCap) {
+        bad('order ' + o.id + ' cash payments Rs ' + cashIn +
+          ' exceed amount due Rs ' + cashCap);
+      }
+      if (refunds > cashIn) {
+        bad('order ' + o.id + ' refunds Rs ' + refunds +
+          ' exceed cash paid Rs ' + cashIn);
+      }
+      if (o.paymentStatus === 'collected') {
+        var expectedCollected = o.codCollectedAmount != null
+          ? o.codCollectedAmount : collectedSum;
+        if (collectedSum !== expectedCollected) {
+          bad('order ' + o.id + ' collected payments do not reconcile to codCollectedAmount');
+        }
+        if (expectedCollected > 0 && collectedSum === 0) {
+          bad('order ' + o.id + ' marked collected with no collected payment record');
+        }
+        if ((o.codShortfall || 0) !== Math.max(0, (o.total || 0) -
+            (o.creditApplied || 0) - (o.creditRestored || 0) - expectedCollected)) {
+          bad('order ' + o.id + ' COD shortfall does not reconcile');
+        }
+      }
+      if (o.paymentStatus === 'paid' && paidSum !== cashCap && cashCap > 0) {
+        bad('order ' + o.id + ' marked paid but paid payments Rs ' + paidSum +
+          ' do not equal amount due Rs ' + cashCap);
+      }
+      if (o.paymentStatus === 'refund_pending' && refunds !== cashIn) {
+        bad('order ' + o.id + ' refund pending does not equal cash paid');
+      }
+    });
+    var returnByIdV = {};
+    s.returns.forEach(function (r) { returnByIdV[r.id] = r; });
+    var creditReturnSeen = {};
     s.credits.forEach(function (c) {
       if (!isFinite(c.amount) || c.amount <= 0) bad('credit ' + c.id + ' amount invalid');
       if (c.balance != null && (!isFinite(c.balance) || c.balance < 0 || c.balance > c.amount)) {
@@ -3985,10 +5142,53 @@
       if (c.balance != null && c.redeemedAmount != null && c.balance + c.redeemedAmount !== c.amount) {
         bad('credit ' + c.id + ' balance plus redeemed does not equal amount');
       }
+      if (!customerIds[c.customerId]) bad('credit ' + c.id + ' customer missing');
+      // Store credit is minted only by an approved return, exactly once,
+      // capped at that return's creditAmount. A free-standing credit
+      // record is fabricated liability (manager/owner PUT tamper).
+      var srcReturn = c.returnId ? returnByIdV[c.returnId] : null;
+      if (!srcReturn) {
+        bad('credit ' + c.id + ' has no source return');
+      } else {
+        if (srcReturn.status !== 'approved') bad('credit ' + c.id + ' source return is not approved');
+        if (srcReturn.customerId !== c.customerId) bad('credit ' + c.id + ' customer does not match source return');
+        if (isFinite(srcReturn.creditAmount) && c.amount > srcReturn.creditAmount) {
+          bad('credit ' + c.id + ' exceeds source return credit amount');
+        }
+        if (creditReturnSeen[c.returnId]) bad('duplicate store credit for return ' + c.returnId);
+        creditReturnSeen[c.returnId] = true;
+      }
+      if (Array.isArray(c.redemptions)) {
+        var redeemedNet = 0;
+        c.redemptions.forEach(function (r) {
+          if (!r || !isFinite(r.amount) || r.amount <= 0) {
+            bad('credit ' + c.id + ' redemption amount invalid');
+            return;
+          }
+          redeemedNet += r.amount - (r.restoredAmount || 0);
+          var ro = orderByIdV[r.orderId];
+          if (!ro) bad('credit ' + c.id + ' redemption order missing');
+          else if (ro.customerId !== c.customerId) {
+            bad('credit ' + c.id + ' redeemed on another customer order');
+          }
+        });
+        if (c.redeemedAmount != null && redeemedNet !== c.redeemedAmount) {
+          bad('credit ' + c.id + ' redemptions do not reconcile to redeemedAmount');
+        }
+      }
     });
     var approvedReturnOrders = {};
     s.returns.forEach(function (r) {
       if (['pending_inspection', 'approved', 'rejected'].indexOf(r.status) === -1) bad('return ' + r.id + ' status invalid');
+      var ro = orderByIdV[r.orderId];
+      if (!ro) bad('return ' + r.id + ' order missing');
+      else if (r.customerId !== ro.customerId) bad('return ' + r.id + ' customer does not match order');
+      var rErr = validOrderItems({ id: r.id, items: r.items });
+      if (rErr) bad(rErr);
+      if (r.creditAmount != null && (!isFinite(r.creditAmount) || r.creditAmount < 0 ||
+          (r.itemsValue != null && r.creditAmount > r.itemsValue))) {
+        bad('return ' + r.id + ' creditAmount invalid');
+      }
       if (r.status === 'approved') {
         if (approvedReturnOrders[r.orderId]) bad('duplicate approved return for order ' + r.orderId);
         approvedReturnOrders[r.orderId] = true;
@@ -4096,6 +5296,10 @@
       if (shipmentOrders[sh.orderId]) bad('duplicate shipment for order ' + sh.orderId);
       shipmentOrders[sh.orderId] = true;
       if (SHIPMENT_STATUSES.indexOf(sh.status) === -1) bad('shipment ' + sh.id + ' status invalid');
+      if (sh.ndrAttempts != null &&
+          (!Number.isInteger(sh.ndrAttempts) || sh.ndrAttempts < 0 || sh.ndrAttempts > 3)) {
+        bad('shipment ' + sh.id + ' ndrAttempts invalid');
+      }
       if (sh.awb && str(sh.awb).indexOf('DEMO-') !== 0) bad('shipment ' + sh.id + ' AWB is not DEMO- prefixed');
       if (!isFinite(sh.codAmount) || sh.codAmount < 0) bad('shipment ' + sh.id + ' codAmount invalid');
       var so = orderIds[sh.orderId];
@@ -4178,6 +5382,42 @@
       var receivedRecorded = po.receivedLines.reduce(function (n, r) { return n + (r.qty || 0); }, 0);
       if (receivedLedger !== receivedRecorded) bad('purchase order ' + po.id + ' receiving does not reconcile to ledger');
     });
+    if (s.dayCloses != null) {
+      if (!Array.isArray(s.dayCloses)) bad('dayCloses is not an array');
+      else {
+        uniqueIds(s.dayCloses, 'dayClose');
+        s.dayCloses.forEach(function (d) {
+          if (dayNum(d.date) === null) bad('dayClose ' + d.id + ' date invalid');
+          if (!Number.isInteger(d.countedCash) || d.countedCash < 0) bad('dayClose ' + d.id + ' countedCash invalid');
+          if (!isFinite(d.expectedCodCash) || d.expectedCodCash < 0) bad('dayClose ' + d.id + ' expectedCodCash invalid');
+          if (d.variance !== d.countedCash - d.expectedCodCash) bad('dayClose ' + d.id + ' variance does not reconcile');
+          if (d.variance !== 0 && !capText(d.varianceReason, 300)) bad('dayClose ' + d.id + ' variance without reason');
+        });
+      }
+    }
+    s.orders.forEach(function (o) {
+      if (o.confirmation != null) {
+        var cf = o.confirmation;
+        if (typeof cf !== 'object' || !Array.isArray(cf.attempts) ||
+            ['pending', 'retry', 'confirmed', 'unreachable', 'cancelled-by-customer'].indexOf(cf.status) === -1) {
+          bad('order ' + o.id + ' confirmation invalid');
+        } else if (cf.status === 'confirmed' && !o.codVerified) {
+          bad('order ' + o.id + ' confirmation confirmed but COD not verified');
+        }
+      }
+    });
+    s.returns.forEach(function (r) {
+      if (r.reasonCode != null && RETURN_REASON_CODES.indexOf(r.reasonCode) === -1) {
+        bad('return ' + r.id + ' reasonCode invalid');
+      }
+      if (r.exchangeHold != null) {
+        var h = r.exchangeHold;
+        if (!h || !productIds[h.productId] || !isPosInt(h.qty) ||
+            ['held', 'released', 'expired', 'converted'].indexOf(h.status) === -1) {
+          bad('return ' + r.id + ' exchangeHold invalid');
+        }
+      }
+    });
     s.backupLog.forEach(function (b) {
       if (['export', 'restore'].indexOf(b.kind) === -1) bad('backup log ' + b.id + ' kind invalid');
     });
@@ -4242,14 +5482,17 @@
       automations: [], automationRuns: [], reviews: [], feedback: [],
       campaigns: [], issues: [], messageTemplates: [], flows: [], waitlist: [],
       staff: [], shipments: [], sitePages: [], siteBanners: [], vendors: [],
-      purchaseOrders: [], backupLog: [], currentActor: 'Admin',
+      purchaseOrders: [], backupLog: [], dayCloses: [], currentActor: 'Admin',
       messagingPaused: false,
       settings: {
         whatsapp: '+91-7426877067',
         address: '30-A Vishvesharia Nagar, Gopalpura Bypass, Jaipur 302018',
         hours: 'Mon–Sun, 9:00 AM – 9:00 PM',
         email: '',
-        exchangeDays: 7
+        exchangeDays: 7,
+        savedViews: [], notificationReads: {},
+        festival: { enabled: false, name: '', startsDate: null, cutoffDate: null, capacityOrders: null },
+        copilotDrafts: []
       },
       seq: { order: 1000, 'return': 100, payment: 100, credit: 100, ledger: 0, chat: 100, task: 100, expense: 100,
         event: 0, lead: 100, post: 100, note: 100, automation: 100, run: 100, review: 100,
@@ -4502,7 +5745,7 @@
         po.demo = true;
       }
     });
-    var collections = ['orders','customers','chats','payments','returns','credits','expenses','tasks','events','leads','contentPosts','customerNotes','automations','automationRuns','reviews','feedback','campaigns','issues','messageTemplates','flows','waitlist','staff','shipments','sitePages','siteBanners','vendors','purchaseOrders','backupLog'];
+    var collections = ['orders','customers','chats','payments','returns','credits','expenses','tasks','events','leads','contentPosts','customerNotes','automations','automationRuns','reviews','feedback','campaigns','issues','messageTemplates','flows','waitlist','staff','shipments','sitePages','siteBanners','vendors','purchaseOrders','backupLog','dayCloses'];
     var keep = {};
     collections.forEach(function (k) {
       keep[k] = {};
@@ -4538,6 +5781,19 @@
       return !!keptRefs[e.ref];
     });
     s.audit = (s.audit || []).filter(function (e) { return !e.demo; });
+    // Copilot drafts whose evidence records were all sample/purged go too;
+    // saved views, notification reads and festival settings are user
+    // preferences and are preserved with the rest of settings.
+    if (s.settings && Array.isArray(s.settings.copilotDrafts)) {
+      var liveRefs = {};
+      collections.concat(['payments']).forEach(function (k) {
+        (s[k] || []).forEach(function (r) { if (r && r.id) liveRefs[r.id] = true; });
+      });
+      s.settings.copilotDrafts = s.settings.copilotDrafts.filter(function (d) {
+        var ev = (d && d.evidence) || [];
+        return !ev.length || ev.some(function (e) { return liveRefs[e.refId]; });
+      });
+    }
     // products/settings/seq/today/messagingPaused preserved as-is.
     return s;
   }
@@ -4596,8 +5852,12 @@
     var allowed = modulesForRole(role);
     function can(mod) { return allowed.indexOf(mod) !== -1; }
     function out(answer, source, period, evidence, intent) {
+      /* R2: evidence links are role-filtered centrally for EVERY intent,
+         so no intent can link to a module the role cannot open
+         (e.g. marketer -> Orders, support -> Shipping). */
       return { ok: true, intent: intent, answer: answer, source: source,
-        period: period, evidence: evidence || [],
+        period: period,
+        evidence: (evidence || []).filter(function (e) { return e && can(e.module); }),
         llm: 'not-connected', engine: 'deterministic-records' };
     }
     function refuse(msg, intent) {
@@ -4607,8 +5867,12 @@
     }
     if (q.trim().length < 3) return refuse('Please ask a question about orders, revenue, stock, leads, returns or website activity.');
     /* PII extraction attempts: never reveal phone/email/address via copilot */
-    if (cpHas(q, ['phone number', 'mobile number', 'email address', 'address batao', 'number do', 'contact details'])) {
+    if (cpHas(q, ['phone', 'mobile', 'email', 'address', 'whatsapp number', 'contact details', 'number batao', 'number do'])) {
       return refuse('Customer contact details are not shared through Copilot. Open the customer record in Customers if your role allows it.', 'pii-refused');
+    }
+    if (!roleDef(role)) return refuse('Your role cannot use Copilot.', 'role-refused');
+    if (cpHas(q, ['competitor', 'dusri', 'dusre', 'other brand', 'market', 'bazaar', 'rival', 'seller', 'amazon', 'flipkart', 'myntra', 'meesho', 'ajio'])) {
+      return refuse('I only answer from Vaanijyam records. Competitor or market figures are not in the records.', 'refused');
     }
     var period = cpPeriod(q, state);
     var orders = state.orders || [];
@@ -4618,25 +5882,32 @@
     if (cpHas(q, ['summary', 'aaj ka', 'pulse', 'bottleneck', 'atka', 'stuck', 'kya karna', 'attention', 'problem'])) {
       var c = actionCounts(state);
       var parts = [];
-      if (c.newOrders) parts.push(c.newOrders + ' new order(s) waiting for confirmation');
-      if (c.toPack) parts.push(c.toPack + ' order(s) to pack');
+      if (can('orders') && c.newOrders) parts.push(c.newOrders + ' new order(s) waiting for confirmation');
+      if (can('orders') && c.toPack) parts.push(c.toPack + ' order(s) to pack');
       if (can('finance') && c.paymentExceptions) parts.push(c.paymentExceptions + ' payment exception(s)');
-      if (c.returnsPending) parts.push(c.returnsPending + ' return(s) pending inspection' +
+      if (can('returns') && c.returnsPending) parts.push(c.returnsPending + ' return(s) pending inspection' +
         (c.overdueReturns ? ' (' + c.overdueReturns + ' overdue)' : ''));
-      if (c.lowStock) parts.push(c.lowStock + ' product(s) low on stock');
-      if (c.unreadChats) parts.push(c.unreadChats + ' unread message(s)');
-      if (c.leadsNeedingAction) parts.push(c.leadsNeedingAction + ' lead(s) need follow-up');
+      if (can('inventory') && c.lowStock) parts.push(c.lowStock + ' product(s) low on stock');
+      if (can('inbox') && c.unreadChats) parts.push(c.unreadChats + ' unread message(s)');
+      if (can('leads') && c.leadsNeedingAction) parts.push(c.leadsNeedingAction + ' lead(s) need follow-up');
       var todayOrders = liveOrders.filter(function (o) { return cpInPeriod(o.createdAt, state, { days: 1 }); });
-      var todayRev = todayOrders.reduce(function (n, o) { return n + (o.total || 0); }, 0);
-      var ans = 'Today: ' + todayOrders.length + ' order(s), ' + cpMoney(todayRev) + ' order value. ' +
+      /* R1: today's order value is a finance figure — only roles that can
+         view Finance see it, exactly as the revenue intent refuses the
+         rest. Orders-only roles still get the order count, never money. */
+      var todayRev = can('finance')
+        ? todayOrders.reduce(function (n, o) { return n + (o.total || 0); }, 0) : 0;
+      var ans = (can('finance')
+        ? 'Today: ' + todayOrders.length + ' order(s), ' + cpMoney(todayRev) + ' order value. '
+        : can('orders') ? 'Today: ' + todayOrders.length + ' order(s). ' : '') +
         (parts.length ? 'Needs attention: ' + parts.join('; ') + '.' : 'Nothing is waiting for action right now.') +
-        cpSampleNote(todayOrders);
+        cpSampleNote([].concat(can('orders') ? todayOrders : [], can('returns') ? (state.returns || []).filter(function(r){return r.status==='pending_inspection';}) : [], can('leads') ? (state.leads || []) : [], can('inbox') ? (state.chats || []) : []));
       return out(ans, 'Orders + Action Centre counts from records', 'Today (' + state.today + ')',
-        [{ label: 'Open Action Centre', module: 'action' }, { label: 'Open Orders', module: 'orders' }], 'summary');
+        [{ label: 'Open Action Centre', module: 'action' }, { label: 'Open Orders', module: 'orders' }]
+          .filter(function (e) { return can(e.module); }), 'summary');
     }
     /* Revenue / sales */
     if (cpHas(q, ['revenue', 'sales', 'bikri', 'kamai', 'kitna bika', 'income'])) {
-      if (!can('finance') && !can('orders')) return refuse('Your role cannot view sales figures.', 'role-refused');
+      if (!can('finance')) return refuse('Your role cannot view sales figures. Ask the owner or manager.', 'role-refused');
       var inP = liveOrders.filter(function (o) { return cpInPeriod(o.createdAt, state, period); });
       var rev = inP.reduce(function (n, o) { return n + (o.total || 0); }, 0);
       var aov = inP.length ? Math.round(rev / inP.length) : 0;
@@ -4647,19 +5918,24 @@
         [{ label: 'Open Orders', module: 'orders' }, { label: 'Open Finance', module: 'finance' }], 'revenue');
     }
     /* Finance / COD / profit */
-    if (cpHas(q, ['profit', 'munafa', 'cod pending', 'cash pending', 'collected', 'finance', 'paisa', 'payment exception'])) {
+    if (cpHas(q, ['profit', 'munafa', 'cod pending', 'cash pending', 'collected', 'finance', 'paisa', 'payment exception', 'failed payment', 'pending payment', 'refund pending', 'refunds pending', 'payment issue', 'payment problem'])) {
       if (!can('finance')) return refuse('Your role cannot view finance figures. Ask the owner or manager.', 'role-refused');
       var f = financeSummary(state);
       var ans3 = 'Collected: ' + cpMoney(f.collectedTotal) + ' (prepaid ' + cpMoney(f.gatewayCollected) +
-        ', COD ' + cpMoney(f.codCollected) + '). COD pending with courier/customer: ' +
+        ', COD ' + cpMoney(f.codCollected) + '). COD receivable pending (in transit ' +
+        cpMoney(f.codInTransit) + ', delivered uncollected ' + cpMoney(f.codDeliveredUncollected) + '): ' +
         cpMoney(f.codPendingCourier) + '. Refunds pending: ' + cpMoney(f.refundsPending) +
+        '. Refunds paid: ' + cpMoney(f.refundsPaid) +
         '. Store credit outstanding: ' + cpMoney(f.storeCreditOutstanding) +
-        '. Profit cannot be stated yet — missing: ' + (f.missingCosts.join(', ') || 'verified costs') + '.';
+        '. Payment exceptions: ' + actionCounts(state).paymentExceptions + ' order(s).' +
+        ' Profit cannot be stated yet — missing: ' + (f.missingCosts.join(', ') || 'verified costs') + '.' +
+        cpSampleNote((state.payments || []).concat(state.expenses || [], state.credits || [], orders.filter(function(o){return o.paymentMethod==='COD' || o.paymentStatus==='failed' || o.paymentStatus==='pending';})));
       return out(ans3, 'Finance records (payments, orders, credits, expenses)', 'All records to ' + state.today,
         [{ label: 'Open Finance', module: 'finance' }], 'finance');
     }
     /* Orders to pack / pending orders */
     if (cpHas(q, ['pack', 'pending order', 'new order', 'orders kitne', 'kitne order'])) {
+      if (!can('orders')) return refuse('Your role cannot view orders.', 'role-refused');
       var c2 = actionCounts(state);
       return out(c2.newOrders + ' new order(s) waiting for confirmation, ' + c2.toPack +
         ' confirmed order(s) to pack.' + cpSampleNote(orders.filter(function (o) {
@@ -4669,6 +5945,7 @@
     }
     /* Low stock */
     if (cpHas(q, ['low stock', 'stock khatam', 'stock kam', 'reorder', 'inventory'])) {
+      if (!can('inventory')) return refuse('Your role cannot view inventory.', 'role-refused');
       var balMap = ledgerBalances(state);
       var low = [];
       (state.products || []).forEach(function (p) {
@@ -4703,6 +5980,7 @@
     }
     /* Returns */
     if (cpHas(q, ['return', 'exchange', 'refund'])) {
+      if (!can('returns')) return refuse('Your role cannot view returns.', 'role-refused');
       var rets = state.returns || [];
       var pend = rets.filter(function (r) { return r.status === 'pending_inspection'; });
       return out(pend.length + ' return(s) pending inspection, ' + rets.length +
@@ -4712,6 +5990,7 @@
     }
     /* Top product */
     if (cpHas(q, ['sabse zyada', 'top product', 'best seller', 'bestseller', 'zyada bika', 'top selling'])) {
+      if (!can('products')) return refuse('Your role cannot view product performance.', 'role-refused');
       var sold = {};
       liveOrders.forEach(function (o) {
         (o.items || []).forEach(function (it) {
@@ -4722,8 +6001,12 @@
       var ranked = Object.keys(sold).sort(function (a, b) { return sold[b] - sold[a]; }).slice(0, 5);
       if (!ranked.length) return out('No order items recorded yet, so no top product can be stated.',
         'Order items', 'All records', [{ label: 'Open Orders', module: 'orders' }], 'top-product');
+      var topUnits = sold[ranked[0]];
+      var tied = Object.keys(sold).filter(function (k) { return sold[k] === topUnits; }).length;
       return out('Top by units in orders: ' + ranked.map(function (k) {
-          return k + ' (' + sold[k] + ')'; }).join(', ') + '.' + cpSampleNote(liveOrders),
+          return k + ' (' + sold[k] + ')'; }).join(', ') + '.' +
+        (tied > 1 ? ' Note: ' + tied + ' products are tied at ' + topUnits + ' unit(s), so there is no single bestseller in the records.' : '') +
+        cpSampleNote(liveOrders),
         'Order items (cancelled excluded)', 'All records to ' + state.today,
         [{ label: 'Open Products', module: 'products' }, { label: 'Open Orders', module: 'orders' }], 'top-product');
     }
@@ -4747,22 +6030,1025 @@
       var fn = funnelSummary(state, period.days === 1 ? 7 : period.days);
       return out('Last ' + fn.days + ' days: ' + fn.sessions + ' session(s), ' + fn.productViews +
         ' product view(s), ' + fn.cartSessions + ' cart session(s), ' + fn.purchaseSessions +
-        ' purchase session(s), conversion ' + fn.conversionPct + '%.',
+        ' purchase session(s), conversion ' + fn.conversionPct + '%.' + cpSampleNote(state.events || []),
         'Website analytics events recorded server-side', 'Last ' + fn.days + ' days',
         [{ label: 'Open Intelligence', module: 'intelligence' }], 'intelligence');
     }
     /* Tasks / inbox / support */
     if (cpHas(q, ['task', 'kaam baki', 'todo'])) {
+      if (!can('tasks')) return refuse('Your role cannot view tasks.', 'role-refused');
       var open = (state.tasks || []).filter(function (t) { return !t.done; });
       return out(open.length + ' open task(s).' + cpSampleNote(open), 'Tasks records',
         'Now (' + state.today + ')', [{ label: 'Open Tasks', module: 'tasks' }], 'tasks');
     }
     if (cpHas(q, ['message', 'inbox', 'chat', 'unread'])) {
+      if (!can('inbox')) return refuse('Your role cannot view the inbox.', 'role-refused');
       var c4 = actionCounts(state);
-      return out(c4.unreadChats + ' unread message(s) in Inbox.', 'Inbox records',
+      return out(c4.unreadChats + ' unread message(s) in Inbox.' + cpSampleNote(state.chats || []), 'Inbox records',
         'Now (' + state.today + ')', [{ label: 'Open Inbox', module: 'inbox' }], 'inbox');
     }
     return refuse('I can answer from records about: today summary, revenue, orders to pack, low stock, leads, returns, finance/COD, top products, customers, website views, tasks and inbox. I will not guess figures outside the records.');
+  }
+
+  /* ---------------- operations layer (Lane 1, 2026-12-10) ----------------
+     COD Confirmation Desk + risk, bulk fulfilment, pick/pack data, NDR
+     queue/playbooks, day-close/handover, returns QC + exchange hold.
+     Deterministic only: every score/figure is computed from records and
+     carries its evidence. Existing guards are reused, never bypassed:
+     ship still requires codVerified, NDR cap still applies, credit caps
+     still apply. No provider is connected by any of this. */
+
+  var COD_ATTEMPT_OUTCOMES = ['confirmed', 'no-answer', 'wrong-number',
+    'cancelled-by-customer', 'address-fixed', 'retry-later'];
+  var RETURN_REASON_CODES = ['size-fit', 'fabric', 'damage', 'wrong-item',
+    'changed-mind', 'other'];
+  var NDR_PLAYBOOKS = {
+    'wrong-address': ['Call the customer and capture the corrected address + landmark',
+      'Log the corrected address here, then reattempt'],
+    'phone-unreachable': ['Retry in a different time window',
+      'Capture an alternate number, then reattempt'],
+    'not-available': ['Ask the customer for a chosen redelivery date',
+      'Log the date, then reattempt'],
+    'refused': ['Capture the refusal reason (price / fit / changed mind)',
+      'Flagged for COD risk on the next order; start RTO if refusal is final']
+  };
+
+  function phoneDigits(v) { return str(v).replace(/\D/g, '').slice(-10); }
+  function customerOf(state, order) {
+    return findById(state.customers || [], order && order.customerId);
+  }
+  function confirmationOf(order) {
+    if (!order || order.paymentMethod !== 'COD') return null;
+    var c = order.confirmation;
+    if (c && typeof c === 'object' && Array.isArray(c.attempts)) return c;
+    // Legacy orders verified before the desk existed: derived, labelled.
+    return { status: order.codVerified ? 'confirmed' : 'pending',
+      attempts: [], legacy: true,
+      confirmedBy: order.codVerified ? 'recorded before confirmation desk' : null,
+      confirmedAt: null };
+  }
+  function ensureConfirmation(order) {
+    if (!order.confirmation || typeof order.confirmation !== 'object' ||
+        !Array.isArray(order.confirmation.attempts)) {
+      order.confirmation = confirmationOf(order);
+      delete order.confirmation.legacy;
+    }
+    return order.confirmation;
+  }
+
+  /* Deterministic COD risk. Points and evidence are both returned so the
+     UI can show WHY; score >= 3 requires owner/manager confirmation. */
+  function codRisk(state, order, opts) {
+    opts = opts || {};
+    var reasons = [];
+    function add(code, points, evidence) {
+      reasons.push({ code: code, points: points, evidence: evidence });
+    }
+    if (!order || order.paymentMethod !== 'COD') {
+      return { score: 0, band: 'low', reasons: [], managerConfirmRequired: false,
+        threshold: null };
+    }
+    var cust = customerOf(state, order);
+    var phone = phoneDigits(order.customerPhone || (cust && cust.phone));
+    var sameCustomer = (state.orders || []).filter(function (o) {
+      if (o.id === order.id) return false;
+      if (o.customerId === order.customerId) return true;
+      var oc = customerOf(state, o);
+      return phone && phoneDigits(o.customerPhone || (oc && oc.phone)) === phone;
+    });
+    // Repeat RTO / refused delivery on this customer/phone.
+    var rtoOrders = sameCustomer.filter(function (o) {
+      var sh = shipmentForOrder(state, o.id);
+      return sh && (sh.status === 'rto-initiated' || sh.status === 'rto-received' ||
+        sh.ndrReason === 'refused');
+    });
+    if (rtoOrders.length) {
+      add('repeat-rto', 2, rtoOrders.length + ' earlier order(s) returned/refused: ' +
+        rtoOrders.map(function (o) { return o.id; }).join(', '));
+    }
+    // Duplicate: same product+size in another open order within a day,
+    // or 3+ open COD orders for this customer/phone.
+    var openCod = sameCustomer.filter(function (o) {
+      return o.paymentMethod === 'COD' &&
+        ['new', 'confirmed', 'packed'].indexOf(o.status) !== -1;
+    });
+    var dup = openCod.filter(function (o) {
+      var gap = daysBetween(o.createdAt, order.createdAt);
+      if (gap === null || Math.abs(gap) > 1) return false;
+      return (o.items || []).some(function (it) {
+        return (order.items || []).some(function (mine) {
+          return mine.productId === it.productId && String(mine.size) === String(it.size);
+        });
+      });
+    });
+    if (dup.length) {
+      add('duplicate-order', 2, 'Same item+size in open order(s) within a day: ' +
+        dup.map(function (o) { return o.id; }).join(', '));
+    } else if (openCod.length >= 2) {
+      add('many-open-cod', 2, (openCod.length + 1) +
+        ' open COD orders for this customer/phone (including this one)');
+    }
+    var due = Math.max(0, order.total - (order.creditApplied || 0));
+    var threshold = opts.highValueThreshold != null ? opts.highValueThreshold
+      : (state.settings && state.settings.codHighValueThreshold != null
+        ? state.settings.codHighValueThreshold : 3000);
+    if (due > threshold) {
+      add('high-value', 1, 'COD due Rs ' + due + ' is over the Rs ' + threshold +
+        ' high-value threshold' +
+        (state.settings && state.settings.codHighValueThreshold != null
+          ? ' (owner-set)' : ' (default — owner threshold not set)'));
+    }
+    var address = capText(order.deliveryAddress || (cust && cust.address), 300);
+    var pin = capText(order.deliveryPin || (cust && cust.pin), 6);
+    if (address.length < 10 || !/^\d{6}$/.test(pin)) {
+      add('incomplete-address', 1,
+        'Delivery address/PIN incomplete on record (address ' +
+        (address ? 'present' : 'missing') + ', PIN ' +
+        (/^\d{6}$/.test(pin) ? 'present' : 'missing/invalid') + ')');
+    }
+    if (phone.length !== 10 || /^(\d)\1{9}$/.test(phone) ||
+        '0123456789'.indexOf(phone) !== -1 || '9876543210'.indexOf(phone) !== -1) {
+      add('suspicious-phone', 1, 'Phone on record looks invalid or patterned');
+    }
+    var deliveredBefore = sameCustomer.some(function (o) { return o.status === 'delivered'; });
+    if (!deliveredBefore) {
+      add('first-time-cod', 1, 'No earlier delivered order for this customer/phone');
+    }
+    var badAttempts = 0;
+    sameCustomer.forEach(function (o) {
+      var c = confirmationOf(o);
+      if (c) c.attempts.forEach(function (a) {
+        if (a.outcome === 'no-answer' || a.outcome === 'wrong-number') badAttempts++;
+      });
+    });
+    if (badAttempts >= 2) {
+      add('prior-unreachable', 1, badAttempts +
+        ' earlier no-answer/wrong-number confirmation attempt(s) for this customer/phone');
+    }
+    var score = reasons.reduce(function (n, r) { return n + r.points; }, 0);
+    return { score: score, band: score >= 3 ? 'high' : (score === 2 ? 'medium' : 'low'),
+      reasons: reasons, managerConfirmRequired: score >= 3, threshold: threshold,
+      codDue: due };
+  }
+
+  function logCodAttempt(state, orderId, input) {
+    input = input || {};
+    var order = findById(state.orders || [], orderId);
+    if (!order) return fail('Order not found: ' + str(orderId));
+    if (order.paymentMethod !== 'COD') return fail('Only COD orders go through the confirmation desk.');
+    if (['new', 'confirmed', 'packed'].indexOf(order.status) === -1) {
+      return fail('COD confirmation is closed for a ' + order.status + ' order.');
+    }
+    if (order.codVerified) return fail('COD already confirmed for ' + order.id + '.');
+    var channel = capText(input.channel, 20).toLowerCase();
+    if (['call', 'whatsapp', 'in-person'].indexOf(channel) === -1) {
+      return fail('Attempt channel must be call, whatsapp or in-person.');
+    }
+    var outcome = capText(input.outcome, 30).toLowerCase();
+    if (COD_ATTEMPT_OUTCOMES.indexOf(outcome) === -1) {
+      return fail('Attempt outcome must be one of: ' + COD_ATTEMPT_OUTCOMES.join(', ') + '.');
+    }
+    var risk = codRisk(state, order, input);
+    if (outcome === 'confirmed' && risk.managerConfirmRequired &&
+        ['owner', 'manager'].indexOf(capText(input.actorRole, 20).toLowerCase()) === -1) {
+      return fail('Risk score ' + risk.score + ' (' +
+        risk.reasons.map(function (r) { return r.code; }).join(', ') +
+        ') — an owner/manager must confirm ' + order.id + '.');
+    }
+    var fix = null;
+    if (outcome === 'address-fixed') {
+      var f = input.addressFix || {};
+      fix = { address: capText(f.address, 300), city: capText(f.city, 80),
+        pin: capText(f.pin, 6) };
+      if (fix.address.length < 10 || !fix.city || !/^\d{6}$/.test(fix.pin)) {
+        return fail('Address fix needs a full address, city and 6-digit PIN.');
+      }
+    }
+    if (outcome === 'cancelled-by-customer') {
+      // transitionOrder will re-check this; failing here keeps the
+      // attempt log untouched when the cancel cannot execute.
+      var codItemErr = validOrderItems(order);
+      if (codItemErr) return fail(codItemErr);
+    }
+    var retryAt = null;
+    if (input.nextRetryAt) {
+      retryAt = validIsoTimestamp(input.nextRetryAt) ||
+        (dayNum(input.nextRetryAt) !== null ? str(input.nextRetryAt).slice(0, 10) : null);
+      if (!retryAt) return fail('Next retry must be a valid date or datetime.');
+    }
+    var conf = ensureConfirmation(order);
+    var attempt = { at: state.today, atIso: nowIsoOf(state, input),
+      channel: channel, outcome: outcome,
+      by: state.currentActor || 'Admin', note: capText(input.note, 300) || null,
+      nextRetryAt: retryAt, riskScore: risk.score };
+    conf.attempts.push(attempt);
+    conf.riskScore = risk.score;
+    conf.riskReasons = risk.reasons;
+    if (fix) {
+      order.deliveryAddress = fix.address;
+      order.deliveryCity = fix.city;
+      order.deliveryPin = fix.pin;
+      attempt.addressFixed = true;
+    }
+    if (outcome === 'confirmed') {
+      conf.status = 'confirmed';
+      conf.confirmedBy = attempt.by;
+      conf.confirmedAt = state.today;
+      conf.confirmedAtIso = attempt.atIso;
+      order.codVerified = true;
+      order.timeline.push({ at: state.today,
+        event: 'COD confirmed by customer (' + channel + ', attempt ' +
+          conf.attempts.length + ', risk ' + risk.score + ')' });
+    } else if (outcome === 'cancelled-by-customer') {
+      var prevStatus = conf.status;
+      conf.status = 'cancelled-by-customer';
+      var cancelled = transitionOrder(state, order.id, 'cancel', input);
+      if (!cancelled.ok) { conf.attempts.pop(); conf.status = prevStatus; return cancelled; }
+      order.timeline.push({ at: state.today,
+        event: 'Customer cancelled at COD confirmation (' + channel + ')' });
+    } else {
+      var misses = conf.attempts.filter(function (a) {
+        return a.outcome === 'no-answer' || a.outcome === 'wrong-number';
+      }).length;
+      conf.status = misses >= 3 ? 'unreachable' : 'retry';
+      conf.nextRetryAt = retryAt;
+      order.timeline.push({ at: state.today,
+        event: 'COD confirmation attempt: ' + outcome + ' (' + channel + ')' });
+    }
+    touchStatus(state, order, input);
+    audit(state, 'cod_attempt_' + outcome.replace(/-/g, '_'), order.id,
+      channel + ' attempt ' + conf.attempts.length + ', outcome ' + outcome +
+      ', risk ' + risk.score);
+    return { ok: true, order: order, confirmation: conf, risk: risk, attempt: attempt };
+  }
+
+  function codDeskQueue(state) {
+    var rows = (state.orders || []).filter(function (o) {
+      return o.paymentMethod === 'COD' && !o.codVerified &&
+        ['new', 'confirmed', 'packed'].indexOf(o.status) !== -1;
+    }).map(function (o) {
+      var age = daysBetween(o.createdAt, state.today);
+      return { order: o, customer: customerOf(state, o),
+        confirmation: confirmationOf(o), risk: codRisk(state, o),
+        ageDays: age === null ? 0 : age,
+        sla: slaStatus(o, { now: state.today, slaHours: 24 }) };
+    });
+    rows.sort(function (a, b) {
+      return b.risk.score - a.risk.score || b.ageDays - a.ageDays ||
+        String(a.order.createdAt).localeCompare(String(b.order.createdAt)) ||
+        String(a.order.id).localeCompare(String(b.order.id));
+    });
+    return rows;
+  }
+  function codConfirmationMetrics(state) {
+    var attempts = 0, confirmed = 0, legacyConfirmed = 0, cancelled = 0,
+      unreachable = 0, confirmedAttempts = 0;
+    (state.orders || []).forEach(function (o) {
+      if (o.paymentMethod !== 'COD') return;
+      var c = confirmationOf(o);
+      if (!c) return;
+      attempts += c.attempts.length;
+      if (c.status === 'confirmed') {
+        confirmed++;
+        // Confirmed with no attempt log = pre-desk / verify_cod path.
+        if (c.legacy || c.attempts.length === 0) legacyConfirmed++;
+        else confirmedAttempts += c.attempts.length;
+      }
+      if (c.status === 'cancelled-by-customer') cancelled++;
+      if (c.status === 'unreachable') unreachable++;
+    });
+    var resolved = confirmed + cancelled + unreachable;
+    return { attempts: attempts, confirmed: confirmed,
+      legacyConfirmed: legacyConfirmed, cancelledByCustomer: cancelled,
+      unreachable: unreachable, pending: codDeskQueue(state).length,
+      confirmationRatePct: resolved ? Math.round(1000 * confirmed / resolved) / 10 : null,
+      attemptsPerConfirmed: (confirmed - legacyConfirmed) > 0
+        ? Math.round(100 * confirmedAttempts / (confirmed - legacyConfirmed)) / 100 : null,
+      definition: 'Rate = confirmed / (confirmed + cancelled-by-customer + unreachable); ' +
+        'legacy confirmations (before the desk) have no attempt log.' };
+  }
+
+  /* Bulk confirm/pack: every row runs the existing transition guard and
+     reports its own result. Partial success is explicit, never silent. */
+  function bulkOrderAction(state, orderIds, action, opts) {
+    opts = opts || {};
+    if (['confirm', 'pack'].indexOf(action) === -1) {
+      return fail('Bulk action must be confirm or pack.');
+    }
+    if (!Array.isArray(orderIds) || !orderIds.length) return fail('Select at least one order.');
+    if (orderIds.length > 100) return fail('Bulk action is capped at 100 orders per run.');
+    var seen = {}, results = [];
+    orderIds.forEach(function (id) {
+      if (seen[id]) { results.push({ id: id, ok: false, error: 'Duplicate selection ignored.' }); return; }
+      seen[id] = true;
+      var r = transitionOrder(state, id, action, opts);
+      results.push(r.ok ? { id: id, ok: true } : { id: id, ok: false, error: r.error });
+    });
+    var done = results.filter(function (r) { return r.ok; }).length;
+    audit(state, 'bulk_' + action, 'orders',
+      done + ' of ' + results.length + ' orders ' + action + 'ed in bulk');
+    return { ok: true, action: action, results: results,
+      done: done, blocked: results.length - done };
+  }
+  function bulkAssignWork(state, kind, ids, assignee, opts) {
+    if (!Array.isArray(ids) || !ids.length) return fail('Select at least one record.');
+    if (ids.length > 100) return fail('Bulk assignment is capped at 100 records per run.');
+    var seenAssign = {};
+    var results = ids.map(function (id) {
+      if (seenAssign[id]) return { id: id, ok: false, error: 'Duplicate selection ignored.' };
+      seenAssign[id] = true;
+      var r = assignWork(state, kind, id, assignee, opts || {});
+      return r.ok ? { id: id, ok: true } : { id: id, ok: false, error: r.error };
+    });
+    var done = results.filter(function (r) { return r.ok; }).length;
+    return { ok: true, results: results, done: done, blocked: results.length - done };
+  }
+
+  /* Pick list aggregates SKU+size across selected orders (walk the shelf
+     once). Only confirmed/packed orders are pickable; the rest are
+     reported as skipped with the reason. */
+  function pickList(state, orderIds) {
+    var ids = Array.isArray(orderIds) && orderIds.length ? orderIds
+      : (state.orders || []).filter(function (o) { return o.status === 'confirmed'; })
+          .map(function (o) { return o.id; });
+    var map = {}, rows = [], skipped = [], picked = [], seenPick = {};
+    ids.forEach(function (id) {
+      if (seenPick[id]) { skipped.push({ id: id, reason: 'Duplicate selection ignored.' }); return; }
+      seenPick[id] = true;
+      var o = findById(state.orders || [], id);
+      if (!o) { skipped.push({ id: id, reason: 'Order not found.' }); return; }
+      if (['confirmed', 'packed'].indexOf(o.status) === -1) {
+        skipped.push({ id: id, reason: 'Order is ' + o.status + ' — only confirmed/packed orders are picked.' });
+        return;
+      }
+      picked.push(id);
+      aggregateItems(o.items).forEach(function (it) {
+        var key = it.productId + '|' + String(it.size);
+        if (!map[key]) {
+          map[key] = { productId: it.productId, name: it.name, size: it.size,
+            qty: 0, orderIds: [] };
+          rows.push(map[key]);
+        }
+        map[key].qty += it.qty;
+        if (map[key].orderIds.indexOf(id) === -1) map[key].orderIds.push(id);
+      });
+    });
+    rows.sort(function (a, b) {
+      return String(a.name).localeCompare(String(b.name)) ||
+        String(a.size).localeCompare(String(b.size));
+    });
+    return { rows: rows, orderIds: picked, skipped: skipped,
+      totalUnits: rows.reduce(function (n, r) { return n + r.qty; }, 0) };
+  }
+  /* Packing slip / label data per order. Address/phone come only from
+     records already in state — for masked roles the server has blanked
+     them, and the UI must say so instead of inventing a label. */
+  function packingSlips(state, orderIds) {
+    var seenSlip = {};
+    var ids = (Array.isArray(orderIds) ? orderIds : []).filter(function (id) {
+      if (seenSlip[id]) return false;
+      seenSlip[id] = true;
+      return true;
+    });
+    return ids.map(function (id) {
+      var o = findById(state.orders || [], id);
+      if (!o) return { id: id, ok: false, error: 'Order not found.' };
+      var cust = customerOf(state, o);
+      var sh = shipmentForOrder(state, o.id);
+      return { id: o.id, ok: true, demo: !!o.demo, status: o.status,
+        customerName: o.customerName || (cust && cust.name) || '',
+        phone: o.customerPhone || (cust && cust.phone) || '',
+        address: o.deliveryAddress || (cust && cust.address) || '',
+        city: o.deliveryCity || (cust && cust.city) || '',
+        pin: o.deliveryPin || (cust && cust.pin) || '',
+        items: aggregateItems(o.items), total: o.total,
+        paymentMethod: o.paymentMethod,
+        codDue: o.paymentMethod === 'COD'
+          ? Math.max(0, o.total - (o.creditApplied || 0)) : 0,
+        awb: sh ? sh.awb : null,
+        courier: sh ? sh.courier : null };
+    });
+  }
+
+  /* NDR queue: reason playbook + ageing. Deadline only when the owner
+     has set settings.ndrWindowDays — never invented. */
+  function ndrQueue(state) {
+    var windowDays = state.settings && state.settings.ndrWindowDays != null
+      ? state.settings.ndrWindowDays : null;
+    var rows = (state.shipments || []).filter(function (sh) {
+      return sh.status === 'ndr';
+    }).map(function (sh) {
+      var o = findById(state.orders || [], sh.orderId);
+      var since = sh.ndrAt || sh.dispatchedDate;
+      var age = since ? daysBetween(since, state.today) : null;
+      return { shipment: sh, order: o, customer: o ? customerOf(state, o) : null,
+        reason: sh.ndrReason, attempts: sh.ndrAttempts || 0,
+        ageDays: age, playbook: NDR_PLAYBOOKS[sh.ndrReason] || [],
+        deadlineDate: (windowDays != null && since) ? addDays(since, windowDays) : null,
+        windowDays: windowDays,
+        log: Array.isArray(sh.ndrLog) ? sh.ndrLog : [] };
+    }).filter(function (r) { return !!r.order; });
+    rows.sort(function (a, b) {
+      return (b.ageDays || 0) - (a.ageDays || 0) ||
+        String(a.shipment.id).localeCompare(String(b.shipment.id));
+    });
+    return rows;
+  }
+  var NDR_CONTACT_OUTCOMES = ['customer-agreed-reattempt', 'address-corrected',
+    'alternate-number', 'redelivery-date', 'unreachable', 'refused'];
+  function logNdrContact(state, shipmentId, input) {
+    input = input || {};
+    var sh = findById(state.shipments || [], shipmentId);
+    if (!sh) return fail('Shipment not found: ' + str(shipmentId));
+    if (sh.status !== 'ndr') return fail('Only an NDR shipment can be worked in the NDR queue.');
+    var order = findById(state.orders || [], sh.orderId);
+    if (!order) return fail('Order not found for shipment ' + sh.id + '.');
+    var channel = capText(input.channel, 20).toLowerCase();
+    if (['call', 'whatsapp', 'in-person'].indexOf(channel) === -1) {
+      return fail('Contact channel must be call, whatsapp or in-person.');
+    }
+    var outcome = capText(input.outcome, 40).toLowerCase();
+    if (NDR_CONTACT_OUTCOMES.indexOf(outcome) === -1) {
+      return fail('NDR outcome must be one of: ' + NDR_CONTACT_OUTCOMES.join(', ') + '.');
+    }
+    var entry = { at: state.today, atIso: nowIsoOf(state, input), channel: channel,
+      outcome: outcome, by: state.currentActor || 'Admin',
+      note: capText(input.note, 300) || null };
+    // Validate outcome payload AND reattempt eligibility before any
+    // mutation: a failed reattempt must not leave a corrected address /
+    // alternate number / log entry behind with no audit trail.
+    var fix = null, alt = null, redeliveryDate = null;
+    if (outcome === 'address-corrected') {
+      var f = input.addressFix || {};
+      fix = { address: capText(f.address, 300), city: capText(f.city, 80),
+        pin: capText(f.pin, 6) };
+      if (fix.address.length < 10 || !fix.city || !/^\d{6}$/.test(fix.pin)) {
+        return fail('Corrected address needs a full address, city and 6-digit PIN.');
+      }
+    }
+    if (outcome === 'alternate-number') {
+      alt = phoneDigits(input.alternatePhone);
+      if (alt.length !== 10) return fail('Alternate number must be a 10-digit mobile.');
+    }
+    if (outcome === 'redelivery-date') {
+      if (dayNum(input.redeliveryDate) === null) {
+        return fail('Choose the customer redelivery date (YYYY-MM-DD).');
+      }
+      redeliveryDate = str(input.redeliveryDate).slice(0, 10);
+    }
+    if (input.reattempt && (sh.ndrAttempts || 0) >= 3) {
+      return fail('NDR attempt limit reached for ' + sh.id + ' — initiate RTO instead of another reattempt.');
+    }
+    if (fix) {
+      entry.addressCorrected = true;
+      order.deliveryAddress = fix.address;
+      order.deliveryCity = fix.city;
+      order.deliveryPin = fix.pin;
+    }
+    if (alt) {
+      entry.alternatePhone = '+91-' + alt;
+      sh.alternatePhone = entry.alternatePhone;
+    }
+    if (redeliveryDate) {
+      entry.redeliveryDate = redeliveryDate;
+      sh.redeliveryDate = redeliveryDate;
+    }
+    if (!Array.isArray(sh.ndrLog)) sh.ndrLog = [];
+    sh.ndrLog.push(entry);
+    audit(state, 'ndr_contact_' + outcome.replace(/-/g, '_'), sh.id,
+      'Order ' + order.id + ' NDR (' + (sh.ndrReason || 'no reason') + '): ' +
+      outcome + ' via ' + channel);
+    var reattempt = null;
+    if (input.reattempt) {
+      reattempt = transitionShipment(state, sh.id, 'reattempt', input);
+      if (!reattempt.ok) return reattempt; // unreachable: pre-validated above
+    }
+    return { ok: true, shipment: sh, order: order, entry: entry, reattempt: reattempt };
+  }
+
+  /* Day-close / handover. Checklist is computed from records at close
+     time and stored with the close; cash variance needs a reason. */
+  function dayCloseSummary(state, date) {
+    var day = date && dayNum(date) !== null ? str(date).slice(0, 10) : state.today;
+    var codPayments = (state.payments || []).filter(function (p) {
+      return p.method === 'COD' && p.status === 'collected' &&
+        str(p.at).slice(0, 10) === day;
+    });
+    var lastExport = null;
+    (state.backupLog || []).forEach(function (b) {
+      if (b.kind === 'export' && (!lastExport || str(b.at) > str(lastExport))) lastExport = b.at;
+    });
+    return { date: day,
+      codCollectedToday: codPayments.reduce(function (n, p) { return n + p.amount; }, 0),
+      codCollectedCount: codPayments.length,
+      packedNotDispatched: (state.orders || []).filter(function (o) {
+        return o.status === 'packed'; }).map(function (o) { return o.id; }),
+      unconfirmedCod: codDeskQueue(state).map(function (r) { return r.order.id; }),
+      ndrPending: ndrQueue(state).map(function (r) { return r.shipment.id; }),
+      returnsUninspected: (state.returns || []).filter(function (r) {
+        return r.status === 'pending_inspection'; }).map(function (r) { return r.id; }),
+      openTasksDue: (state.tasks || []).filter(function (t) {
+        return !t.done && str(t.due).slice(0, 10) <= day; }).length,
+      ordersCreatedToday: (state.orders || []).filter(function (o) {
+        return str(o.createdAt).slice(0, 10) === day; }).length,
+      lastExportAt: lastExport,
+      alreadyClosed: (state.dayCloses || []).some(function (d) { return d.date === day; }) };
+  }
+  function closeDay(state, input) {
+    input = input || {};
+    if (input.date != null && dayNum(input.date) === null) {
+      return fail('Day-close date must be a valid date (YYYY-MM-DD).');
+    }
+    if (input.date != null && daysBetween(state.today, str(input.date).slice(0, 10)) > 0) {
+      return fail('A future day cannot be closed (' + str(input.date).slice(0, 10) +
+        ' is after ' + state.today + ').');
+    }
+    var summary = dayCloseSummary(state, input.date);
+    if (summary.alreadyClosed) {
+      return fail('Day ' + summary.date + ' is already closed. The handover record is kept as closed.');
+    }
+    if (!Number.isInteger(input.countedCash) || input.countedCash < 0) {
+      return fail('Counted COD cash must be a whole number of rupees (0 or more).');
+    }
+    var variance = input.countedCash - summary.codCollectedToday;
+    var varianceReason = capText(input.varianceReason, 300);
+    if (variance !== 0 && !varianceReason) {
+      return fail('Cash variance is Rs ' + variance +
+        ' (counted Rs ' + input.countedCash + ' vs system Rs ' +
+        summary.codCollectedToday + ') — a variance reason is required.');
+    }
+    var note = capText(input.handoverNote, 1000);
+    if (!note) return fail('A handover note for the next shift is required.');
+    if (!Array.isArray(state.dayCloses)) state.dayCloses = [];
+    var record = { id: 'DAY-' + summary.date, date: summary.date,
+      closedBy: state.currentActor || 'Admin', closedAt: state.today,
+      closedAtIso: nowIsoOf(state, input),
+      expectedCodCash: summary.codCollectedToday,
+      codCollectedCount: summary.codCollectedCount,
+      countedCash: input.countedCash, variance: variance,
+      varianceReason: varianceReason || null, handoverNote: note,
+      carryOver: { packedNotDispatched: summary.packedNotDispatched,
+        unconfirmedCod: summary.unconfirmedCod, ndrPending: summary.ndrPending,
+        returnsUninspected: summary.returnsUninspected,
+        openTasksDue: summary.openTasksDue },
+      lastExportAt: summary.lastExportAt };
+    if (input.demo) record.demo = true;
+    state.dayCloses.push(record);
+    audit(state, 'day_closed', record.id,
+      'Day closed: COD cash counted Rs ' + record.countedCash +
+      ' vs system Rs ' + record.expectedCodCash + ' (variance Rs ' + variance + '); ' +
+      'carry-over packed ' + summary.packedNotDispatched.length +
+      ', unconfirmed COD ' + summary.unconfirmedCod.length +
+      ', NDR ' + summary.ndrPending.length);
+    return { ok: true, dayClose: record, summary: summary };
+  }
+  function latestHandover(state) {
+    var list = (state.dayCloses || []).slice().sort(function (a, b) {
+      return String(b.date).localeCompare(String(a.date));
+    });
+    return list[0] || null;
+  }
+
+  /* Returns QC + exchange hold. QC is evidence, not a new money path:
+     credit still flows through inspectReturn's caps. The hold reserves
+     the exchange size in the ledger (ref = return id) so it cannot sell
+     out while the return travels; convert/release/expiry settle it. */
+  function validateQc(qc) {
+    if (!qc || typeof qc !== 'object') return null;
+    var out = { tagsPresent: !!qc.tagsPresent, worn: !!qc.worn,
+      damaged: !!qc.damaged, smell: !!qc.smell,
+      photoNoteTaken: !!qc.photoNoteTaken,
+      note: capText(qc.note, 300) || null };
+    return out;
+  }
+  function recordReturnQc(state, returnId, input) {
+    input = input || {};
+    var ret = findById(state.returns || [], returnId);
+    if (!ret) return fail('Return not found: ' + str(returnId));
+    if (ret.status !== 'pending_inspection') {
+      return fail('QC can only be recorded while inspection is pending (' + ret.status + ').');
+    }
+    var reasonCode = input.reasonCode == null ? ret.reasonCode
+      : capText(input.reasonCode, 30).toLowerCase();
+    if (reasonCode != null && RETURN_REASON_CODES.indexOf(reasonCode) === -1) {
+      return fail('Return reason must be one of: ' + RETURN_REASON_CODES.join(', ') + '.');
+    }
+    var qc = validateQc(input.qc || input);
+    if (!qc) return fail('QC details are invalid.');
+    qc.checkedBy = state.currentActor || 'Admin';
+    qc.checkedAt = state.today;
+    qc.checkedAtIso = nowIsoOf(state, input);
+    ret.qc = qc;
+    if (reasonCode) ret.reasonCode = reasonCode;
+    audit(state, 'return_qc_recorded', ret.id,
+      'QC: tags ' + (qc.tagsPresent ? 'present' : 'missing') +
+      ', worn ' + (qc.worn ? 'yes' : 'no') + ', damaged ' + (qc.damaged ? 'yes' : 'no') +
+      (ret.reasonCode ? ', reason ' + ret.reasonCode : ''));
+    return { ok: true, 'return': ret, returnRecord: ret, qc: qc };
+  }
+  function holdExchangeSize(state, returnId, input) {
+    input = input || {};
+    var ret = findById(state.returns || [], returnId);
+    if (!ret) return fail('Return not found: ' + str(returnId));
+    if (ret.status !== 'pending_inspection' && ret.status !== 'approved') {
+      return fail('Exchange size can only be held for a pending/approved return (' + ret.status + ').');
+    }
+    if (ret.exchangeHold && ret.exchangeHold.status === 'held') {
+      return fail('Exchange size already held for ' + ret.id + ' (' +
+        ret.exchangeHold.name + ' size ' + ret.exchangeHold.size + ').');
+    }
+    var product = findProduct(state, input.productId ||
+      (ret.items[0] && ret.items[0].productId));
+    if (!product) return fail('Exchange product not found.');
+    var size = findSize(product, input.size);
+    if (!size) return fail('Exchange size not found for ' + product.name + ': ' + str(input.size));
+    var qty = input.qty == null ? 1 : input.qty;
+    if (!isPosInt(qty) || qty > MAX_QTY_PER_LINE) {
+      return fail('Exchange quantity must be a positive whole number.');
+    }
+    var avail = balances(state, product.id, size.size).available;
+    if (qty > avail) {
+      return fail('Only ' + avail + ' unit(s) available to hold for ' +
+        product.name + ' size ' + size.size + '.');
+    }
+    var expiresAt = input.expiresAt && dayNum(input.expiresAt) !== null
+      ? str(input.expiresAt).slice(0, 10)
+      : addDays(state.today, (state.settings && state.settings.exchangeDays != null)
+          ? state.settings.exchangeDays : 7);
+    if (daysBetween(state.today, expiresAt) < 0) {
+      return fail('Exchange hold expiry cannot be in the past.');
+    }
+    ret.exchangeHold = { productId: product.id, name: product.name,
+      size: size.size, qty: qty, status: 'held', heldAt: state.today,
+      heldAtIso: nowIsoOf(state, input), expiresAt: expiresAt,
+      exchangeOrderId: null };
+    addLedger(state, 'reservation', product.id, size.size, qty, ret.id,
+      'Exchange size held for return ' + ret.id);
+    audit(state, 'exchange_hold_created', ret.id,
+      'Held ' + product.name + ' size ' + size.size + ' x' + qty +
+      ' until ' + expiresAt);
+    return { ok: true, 'return': ret, returnRecord: ret, exchangeHold: ret.exchangeHold };
+  }
+  function settleExchangeHold(state, ret, status, reason) {
+    var hold = ret.exchangeHold;
+    if (!hold || hold.status !== 'held') return false;
+    addLedger(state, 'release', hold.productId, hold.size, hold.qty, ret.id,
+      'Exchange hold ' + status + (reason ? ': ' + reason : ''));
+    hold.status = status;
+    hold.settledAt = state.today;
+    audit(state, 'exchange_hold_' + status, ret.id,
+      'Exchange hold ' + status + ' (' + hold.name + ' size ' + hold.size + ')' +
+      (reason ? ' — ' + reason : ''));
+    return true;
+  }
+  function releaseExchangeHold(state, returnId, reason) {
+    var ret = findById(state.returns || [], returnId);
+    if (!ret) return fail('Return not found: ' + str(returnId));
+    if (!ret.exchangeHold || ret.exchangeHold.status !== 'held') {
+      return fail('No active exchange hold on ' + ret.id + '.');
+    }
+    settleExchangeHold(state, ret, 'released', capText(reason, 200) || 'released by staff');
+    return { ok: true, 'return': ret, returnRecord: ret, exchangeHold: ret.exchangeHold };
+  }
+  function expireExchangeHolds(state) {
+    var expired = [];
+    (state.returns || []).forEach(function (ret) {
+      var hold = ret.exchangeHold;
+      if (hold && hold.status === 'held' && hold.expiresAt &&
+          daysBetween(hold.expiresAt, state.today) > 0) {
+        settleExchangeHold(state, ret, 'expired', 'hold expiry ' + hold.expiresAt + ' passed');
+        expired.push(ret.id);
+      }
+    });
+    return { ok: true, expired: expired };
+  }
+  /* Convert an approved return's held size into the exchange order. The
+     hold reservation becomes the order reservation (no double reserve);
+     the order is COD for any balance due so store credit from the return
+     can be redeemed against it through the existing guarded path. */
+  function convertExchangeHold(state, returnId, opts) {
+    opts = opts || {};
+    var ret = findById(state.returns || [], returnId);
+    if (!ret) return fail('Return not found: ' + str(returnId));
+    if (ret.status !== 'approved') {
+      return fail('Exchange order needs an approved return (current: ' + ret.status + ').');
+    }
+    var hold = ret.exchangeHold;
+    if (!hold || hold.status !== 'held') return fail('No active exchange hold on ' + ret.id + '.');
+    if (hold.expiresAt && daysBetween(hold.expiresAt, state.today) > 0) {
+      return fail('Exchange hold expired on ' + hold.expiresAt + ' — release it and hold again if stock allows.');
+    }
+    var product = findProduct(state, hold.productId);
+    var size = product && findSize(product, hold.size);
+    if (!product || !size) return fail('Exchange product/size no longer exists.');
+    var item = { productId: product.id, name: product.name, size: size.size,
+      qty: hold.qty, unitPrice: money(size.price == null ? product.price : size.price) };
+    var order = { id: 'VN-' + (++state.seq.order), customerId: ret.customerId,
+      items: [item], total: itemsTotal([item]), paymentMethod: 'COD',
+      paymentStatus: 'pending_cod', creditApplied: 0, channel: 'Exchange',
+      status: 'confirmed', createdAt: state.today, deliveredAt: null,
+      codVerified: false,
+      confirmation: { status: 'pending', attempts: [] },
+      timeline: [{ at: state.today,
+        event: 'Exchange order created from return ' + ret.id + ' (held size)' }],
+      stockReserved: true, exchangeReturnId: ret.id };
+    stampCreated(state, order, opts);
+    applyAssignment(state, order, { name: null, id: null }, opts);
+    if (ret.demo) order.demo = true;
+    state.orders.push(order);
+    hold.status = 'converted';
+    hold.exchangeOrderId = order.id;
+    hold.settledAt = state.today;
+    audit(state, 'exchange_order_created', order.id,
+      'Exchange for return ' + ret.id + ': ' + item.name + ' size ' + item.size +
+      ', Rs ' + order.total + ' (redeem return store credit against it)');
+    return { ok: true, order: order, 'return': ret, returnRecord: ret };
+  }
+
+  /* ---------------- integration contracts (NOT connected) ----------------
+     Founder connects providers later. This layer defines and tests the
+     contract logic WITHOUT connecting anything: no provider account, no
+     credential, no outbound call, no state mutation. Every status stays
+     'not_connected' (Turnstile: 'connect_ready', enforced by the Worker
+     only when the owner sets its secret). The Worker webhook route
+     answers 503 integration_not_connected until a provider is connected
+     through a separate, approved change that wires these decisions to
+     the existing core transitions.
+     Contract for every webhook provider:
+       - Signature: HMAC-SHA256 hex over the RAW request body, sent as
+         'sha256=<hex>' or bare hex; verified timing-safe before parsing
+         is trusted. A re-serialised body will not verify.
+       - Idempotency: provider event id is the dedupe key; a replayed
+         event id is ignored, and an event whose effect already happened
+         (e.g. payment.captured for a paid order) is stale-ignored.
+       - Ordering: events may arrive duplicate or out of order; the
+         decision function below is monotonic — it never moves an order
+         backwards (failed-after-paid, delivered-before-dispatched and
+         read-before-sent regressions are ignored/rejected).
+       - Retry: sender retries with capped exponential backoff
+         (integrationRetryDelayMs); after the cap the event belongs in a
+         dead-letter queue for owner review, never in a silent drop.
+       - Amounts are integer rupees and must match the order due before
+         any future apply step; mismatch is a reject, not an adjustment. */
+  var INTEGRATION_CONTRACTS = {
+    payment: { status: 'not_connected', kind: 'webhook',
+      signature: 'hmac-sha256-hex-raw-body',
+      eventTypes: ['payment.captured', 'payment.failed', 'refund.processed'],
+      idempotencyKey: 'provider event id', maxRetryAttempts: 8 },
+    whatsapp: { status: 'not_connected', kind: 'webhook',
+      signature: 'hmac-sha256-hex-raw-body',
+      eventTypes: ['message.sent', 'message.delivered', 'message.read', 'message.failed'],
+      idempotencyKey: 'provider event id', maxRetryAttempts: 8 },
+    courier: { status: 'not_connected', kind: 'webhook',
+      signature: 'hmac-sha256-hex-raw-body',
+      eventTypes: ['shipment.dispatched', 'shipment.out_for_delivery',
+        'shipment.delivered', 'shipment.ndr', 'shipment.rto_initiated',
+        'shipment.rto_received'],
+      idempotencyKey: 'provider event id', maxRetryAttempts: 8 },
+    turnstile: { status: 'connect_ready', kind: 'siteverify',
+      signature: 'server-side siteverify (Worker only)',
+      eventTypes: [], idempotencyKey: 'single-use token', maxRetryAttempts: 0 }
+  };
+  function integrationContract(name) {
+    var c = INTEGRATION_CONTRACTS[str(name).toLowerCase()];
+    return c ? JSON.parse(JSON.stringify(c)) : null;
+  }
+  function utf8Bytes(text) {
+    if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(text);
+    var encoded = unescape(encodeURIComponent(text));
+    var out = new Uint8Array(encoded.length);
+    for (var i = 0; i < encoded.length; i++) out[i] = encoded.charCodeAt(i);
+    return out;
+  }
+  // Pure-JS SHA-256 (sync, dependency-free) so signature verification
+  // behaves identically in browser, Worker and Node tests.
+  function sha256Bytes(input) {
+    var K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    var H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    var bytes = Array.prototype.slice.call(input);
+    var bitLen = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    // 64-bit big-endian bit length (messages here are far below 2^32 bits)
+    bytes.push(0, 0, 0, 0,
+      (bitLen >>> 24) & 255, (bitLen >>> 16) & 255, (bitLen >>> 8) & 255, bitLen & 255);
+    function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+    var w = new Array(64);
+    for (var block = 0; block < bytes.length; block += 64) {
+      var t;
+      for (t = 0; t < 16; t++) {
+        w[t] = (bytes[block + t * 4] << 24) | (bytes[block + t * 4 + 1] << 16) |
+          (bytes[block + t * 4 + 2] << 8) | bytes[block + t * 4 + 3];
+      }
+      for (t = 16; t < 64; t++) {
+        var s0 = rotr(w[t - 15], 7) ^ rotr(w[t - 15], 18) ^ (w[t - 15] >>> 3);
+        var s1 = rotr(w[t - 2], 17) ^ rotr(w[t - 2], 19) ^ (w[t - 2] >>> 10);
+        w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+      }
+      var a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (t = 0; t < 64; t++) {
+        var S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        var ch = (e & f) ^ (~e & g);
+        var temp1 = (h + S1 + ch + K[t] + w[t]) | 0;
+        var S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        var temp2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + temp1) | 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) | 0;
+      }
+      H = [(H[0] + a) | 0, (H[1] + b) | 0, (H[2] + c) | 0, (H[3] + d) | 0,
+        (H[4] + e) | 0, (H[5] + f) | 0, (H[6] + g) | 0, (H[7] + h) | 0];
+    }
+    var out = [];
+    H.forEach(function (word) {
+      out.push((word >>> 24) & 255, (word >>> 16) & 255, (word >>> 8) & 255, word & 255);
+    });
+    return out;
+  }
+  function bytesToHex(bytes) {
+    return bytes.map(function (x) { return (x < 16 ? '0' : '') + x.toString(16); }).join('');
+  }
+  function integrationSha256Hex(text) {
+    return bytesToHex(sha256Bytes(utf8Bytes(str(text))));
+  }
+  function hmacSha256Hex(secret, rawBody) {
+    var key = Array.prototype.slice.call(utf8Bytes(str(secret)));
+    if (key.length > 64) key = sha256Bytes(key);
+    while (key.length < 64) key.push(0);
+    var ipad = key.map(function (x) { return x ^ 0x36; });
+    var opad = key.map(function (x) { return x ^ 0x5c; });
+    var inner = sha256Bytes(ipad.concat(Array.prototype.slice.call(utf8Bytes(str(rawBody)))));
+    return bytesToHex(sha256Bytes(opad.concat(inner)));
+  }
+  function verifyWebhookSignature(secret, rawBody, signature) {
+    if (!secret || typeof rawBody !== 'string' || !signature) return false;
+    var given = str(signature).trim().toLowerCase();
+    if (given.indexOf('sha256=') === 0) given = given.slice(7);
+    if (!/^[0-9a-f]{64}$/.test(given)) return false;
+    var expected = hmacSha256Hex(secret, rawBody);
+    var diff = 0;
+    for (var i = 0; i < 64; i++) diff |= given.charCodeAt(i) ^ expected.charCodeAt(i);
+    return diff === 0;
+  }
+  function normalizeIntegrationEvent(provider, payload) {
+    var name = str(provider).toLowerCase();
+    var contract = INTEGRATION_CONTRACTS[name];
+    if (!contract) return fail('Unknown integration provider: ' + str(provider));
+    if (contract.kind !== 'webhook') {
+      return fail(name + ' has no webhook contract (status: ' + contract.status + ').');
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return fail('Webhook payload must be a JSON object.');
+    }
+    var eventId = capText(payload.eventId || payload.id, 120);
+    if (!eventId) return fail('Webhook event id is required for idempotency.');
+    var type = capText(payload.type || payload.event, 60).toLowerCase();
+    if (contract.eventTypes.indexOf(type) === -1) {
+      return fail('Unsupported ' + name + ' event type: ' + (type || '(missing)'));
+    }
+    var orderRef = capText(payload.orderId || payload.orderRef, 60) || null;
+    if ((name === 'payment' || name === 'courier') && !orderRef) {
+      return fail(name + ' event must carry the order reference.');
+    }
+    var amount = null;
+    if (payload.amount != null) {
+      if (!Number.isInteger(payload.amount) || payload.amount < 0) {
+        return fail('Webhook amount must be a non-negative whole number of rupees.');
+      }
+      amount = payload.amount;
+    }
+    if (type === 'payment.captured' && amount == null) {
+      return fail('payment.captured must carry the captured amount.');
+    }
+    var occurredAt = payload.occurredAt == null ? null
+      : validIsoTimestamp(payload.occurredAt);
+    if (payload.occurredAt != null && !occurredAt) {
+      return fail('Webhook occurredAt must be an ISO timestamp.');
+    }
+    return { ok: true, event: { provider: name, eventId: eventId, type: type,
+      orderRef: orderRef, amount: amount, occurredAt: occurredAt,
+      messageRef: capText(payload.messageId || payload.messageRef, 120) || null,
+      status: contract.status } };
+  }
+  /* Pure decision, no mutation. context: {seenEventIds, order,
+     refundStatus, messageStatus}. 'apply' means a future connected
+     handler may run the named core transition; while the provider is
+     not_connected the Worker route refuses before this is ever applied. */
+  function decideIntegrationEvent(event, context) {
+    context = context || {};
+    function decide(action, reason, applyAs) {
+      return { action: action, reason: reason, applyAs: applyAs || null,
+        provider: event && event.provider, eventId: event && event.eventId,
+        connected: false, status: 'not_connected' };
+    }
+    if (!event || !event.provider || !event.eventId || !event.type) {
+      return decide('reject', 'Malformed integration event.');
+    }
+    if ((context.seenEventIds || []).indexOf(event.eventId) !== -1) {
+      return decide('ignore-duplicate', 'Event id already processed.');
+    }
+    var order = context.order || null;
+    if (event.provider === 'payment') {
+      if (!order) return decide('reject', 'Order not found for payment event.');
+      var due = Math.max(0, (order.total || 0) - (order.creditApplied || 0));
+      if (event.type === 'payment.captured') {
+        if (order.paymentStatus === 'paid') {
+          return decide('ignore-stale', 'Order already paid; capture effect already applied.');
+        }
+        if (order.status === 'cancelled' || order.paymentStatus === 'refund_pending') {
+          return decide('ignore-stale', 'Order cancelled; late capture needs manual refund review.');
+        }
+        if (order.paymentMethod !== 'Prepaid' ||
+            ['pending', 'failed'].indexOf(order.paymentStatus) === -1) {
+          return decide('reject', 'Capture does not match order payment state.');
+        }
+        if (event.amount !== due) {
+          return decide('reject', 'Captured amount Rs ' + event.amount +
+            ' does not match amount due Rs ' + due + '.');
+        }
+        return decide('apply', 'Capture matches unpaid prepaid order.', 'capture_prepaid');
+      }
+      if (event.type === 'payment.failed') {
+        if (order.paymentStatus === 'paid') {
+          return decide('ignore-stale', 'Failure arrived after capture; paid state wins.');
+        }
+        if (order.paymentStatus === 'failed') {
+          return decide('ignore-duplicate', 'Order already marked payment failed.');
+        }
+        if (order.paymentStatus !== 'pending') {
+          return decide('reject', 'Failure does not match order payment state.');
+        }
+        return decide('apply', 'Mark prepaid attempt failed.', 'mark_payment_failed');
+      }
+      if (event.type === 'refund.processed') {
+        if (context.refundStatus === 'refunded') {
+          return decide('ignore-duplicate', 'Refund already recorded.');
+        }
+        if (order.paymentStatus !== 'refund_pending') {
+          return decide('ignore-stale', 'No refund is pending for this order.');
+        }
+        return decide('apply', 'Record refund payout.', 'record_refund');
+      }
+    }
+    if (event.provider === 'courier') {
+      if (!order) return decide('reject', 'Order not found for courier event.');
+      var courierApply = { 'shipment.dispatched': 'ship',
+        'shipment.out_for_delivery': 'out_for_delivery',
+        'shipment.delivered': 'deliver', 'shipment.ndr': 'mark_ndr',
+        'shipment.rto_initiated': 'initiate_rto',
+        'shipment.rto_received': 'receive_rto' };
+      if (order.status === 'delivered' && event.type !== 'shipment.delivered') {
+        return decide('ignore-stale', 'Order already delivered; later courier event is stale.');
+      }
+      if (event.type === 'shipment.delivered' && order.status === 'delivered') {
+        return decide('ignore-duplicate', 'Delivery already recorded.');
+      }
+      if (event.type === 'shipment.dispatched' && order.status !== 'packed') {
+        return decide(order.status === 'shipped' ? 'ignore-duplicate' : 'reject',
+          'Dispatch requires a packed order (current: ' + order.status + ').');
+      }
+      if (event.type !== 'shipment.dispatched' && order.status !== 'shipped') {
+        return decide('reject', 'Courier event ' + event.type +
+          ' requires a shipped order (current: ' + order.status + '); out-of-order events are not applied.');
+      }
+      return decide('apply', 'Courier event matches order state.', courierApply[event.type]);
+    }
+    if (event.provider === 'whatsapp') {
+      var rank = { 'message.sent': 1, 'message.delivered': 2, 'message.read': 3 };
+      var current = context.messageStatus || null;
+      if (current === 'failed' && event.type !== 'message.failed') {
+        return decide('ignore-stale', 'Message already failed; later status is stale.');
+      }
+      if (event.type === 'message.failed') {
+        if (current === 'read' || current === 'delivered') {
+          return decide('ignore-stale', 'Failure arrived after delivery; delivered state wins.');
+        }
+        if (current === 'failed') return decide('ignore-duplicate', 'Message already marked failed.');
+        return decide('apply', 'Mark message failed.', 'mark_message_failed');
+      }
+      var currentRank = { sent: 1, delivered: 2, read: 3 }[current] || 0;
+      if (rank[event.type] <= currentRank) {
+        return decide(rank[event.type] === currentRank ? 'ignore-duplicate' : 'ignore-stale',
+          'Message status already at or past ' + event.type + '.');
+      }
+      return decide('apply', 'Advance message status.', 'advance_message_status');
+    }
+    return decide('reject', 'Unknown integration provider.');
+  }
+  function integrationRetryDelayMs(attempt, eventId) {
+    if (!Number.isInteger(attempt) || attempt < 1) return null;
+    if (attempt > 8) return null; // dead-letter for owner review
+    var base = Math.min(3600000, 30000 * Math.pow(2, attempt - 1));
+    var jitterSeed = integrationSha256Hex(str(eventId || '') + ':' + attempt);
+    var jitter = parseInt(jitterSeed.slice(0, 2), 16) * 4; // 0-1020ms, deterministic
+    return base + jitter;
   }
 
   /* ---------------- exports ---------------- */
@@ -4781,6 +7067,17 @@
     addExpense: addExpense,
     addTask: addTask,
     toggleTask: toggleTask,
+    assignWork: assignWork, myQueue: myQueue, slaStatus: slaStatus,
+    codRisk: codRisk, confirmationOf: confirmationOf, logCodAttempt: logCodAttempt,
+    codDeskQueue: codDeskQueue, codConfirmationMetrics: codConfirmationMetrics,
+    bulkOrderAction: bulkOrderAction, bulkAssignWork: bulkAssignWork,
+    pickList: pickList, packingSlips: packingSlips,
+    ndrQueue: ndrQueue, logNdrContact: logNdrContact, NDR_PLAYBOOKS: NDR_PLAYBOOKS,
+    dayCloseSummary: dayCloseSummary, closeDay: closeDay, latestHandover: latestHandover,
+    recordReturnQc: recordReturnQc, holdExchangeSize: holdExchangeSize,
+    releaseExchangeHold: releaseExchangeHold, expireExchangeHolds: expireExchangeHolds,
+    convertExchangeHold: convertExchangeHold,
+    COD_ATTEMPT_OUTCOMES: COD_ATTEMPT_OUTCOMES, RETURN_REASON_CODES: RETURN_REASON_CODES,
     replyChat: replyChat,
     takeoverChat: takeoverChat,
     releaseTakeover: releaseTakeover,
@@ -4831,7 +7128,7 @@
     inviteStaff: inviteStaff, changeStaffRole: changeStaffRole,
     setStaffStatus: setStaffStatus, setActor: setActor,
     shipmentQueue: shipmentQueue, transitionShipment: transitionShipment,
-    codRemittancePending: codRemittancePending, fulfilmentSummary: fulfilmentSummary,
+    codRemittancePending: codRemittancePending, codPendingRows: codPendingRows, fulfilmentSummary: fulfilmentSummary,
     transitionSitePage: transitionSitePage, transitionSiteBanner: transitionSiteBanner,
     contentSummary: contentSummary,
     addVendor: addVendor, createPurchaseOrder: createPurchaseOrder,
@@ -4843,7 +7140,18 @@
     auditArea: auditArea, auditQuery: auditQuery, auditSummary: auditSummary,
     exportCsv: exportCsv, exportJson: exportJson, recordExport: recordExport,
     validateImport: validateImport, recordRestore: recordRestore,
-    backupSummary: backupSummary, copilotAnswer: copilotAnswer, COPILOT_SUGGESTIONS: COPILOT_SUGGESTIONS, priorityList: priorityList, purgeDemo: purgeDemo, recordRefund: recordRefund, restoreCreditForOrder: restoreCreditForOrder
+    backupSummary: backupSummary, cashPaidForOrder: cashPaidForOrder, returnCreditCap: returnCreditCap, copilotAnswer: copilotAnswer, COPILOT_SUGGESTIONS: COPILOT_SUGGESTIONS, priorityList: priorityList, orderGuard: orderGuard,
+    notificationCentre: notificationCentre, markNotificationsRead: markNotificationsRead,
+    ownerExceptionDigest: ownerExceptionDigest,
+    festivalStatus: festivalStatus, updateFestival: updateFestival,
+    SAVED_VIEW_FILTERS: SAVED_VIEW_FILTERS, listSavedViews: listSavedViews,
+    saveSavedView: saveSavedView, deleteSavedView: deleteSavedView,
+    generateCopilotDrafts: generateCopilotDrafts, decideCopilotDraft: decideCopilotDraft,
+    authorizeSettingsDiff: authorizeSettingsDiff, purgeDemo: purgeDemo, recordRefund: recordRefund, restoreCreditForOrder: restoreCreditForOrder,
+    INTEGRATION_CONTRACTS: INTEGRATION_CONTRACTS, integrationContract: integrationContract,
+    integrationSha256Hex: integrationSha256Hex, verifyWebhookSignature: verifyWebhookSignature,
+    normalizeIntegrationEvent: normalizeIntegrationEvent, decideIntegrationEvent: decideIntegrationEvent,
+    integrationRetryDelayMs: integrationRetryDelayMs
   };
 
   if (typeof module !== 'undefined' && module.exports) {

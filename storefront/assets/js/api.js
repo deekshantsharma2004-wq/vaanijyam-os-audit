@@ -156,6 +156,101 @@
   });
   window.addEventListener("pagehide", flush);
 
+  /* ---- Turnstile (connect-ready, honest): the site key comes from
+     GET /api/config. No site key configured = not connected: no widget
+     is loaded and no token is sent (server enforces only when its
+     secret is set). With a site key, a fresh single-use token is
+     obtained per order/lead attempt and sent as turnstileToken.
+     Widget failure rejects with an honest message — never a fake token. */
+  var turnstileConfig = null; /* {status, siteKey} once fetched */
+  var turnstileWidgetId = null;
+  var turnstilePending = null; /* {resolve, reject, timer} */
+  function loadTurnstileConfig() {
+    if (turnstileConfig) return Promise.resolve(turnstileConfig);
+    return fetch(BASE + "/api/config", { credentials: "omit" })
+      .then(function (res) { return res.json().catch(function () { return null; }); })
+      .then(function (body) {
+        turnstileConfig = (body && body.turnstile) ||
+          { status: "not_connected", siteKey: null };
+        return turnstileConfig;
+      })
+      .catch(function () {
+        /* Config unreachable: do not cache, do not block the order —
+           the server remains the enforcement truth. */
+        return { status: "unknown", siteKey: null };
+      });
+  }
+  function loadTurnstileScript() {
+    if (window.turnstile) return Promise.resolve();
+    return new Promise(function (resolve, reject) {
+      var s = document.createElement("script");
+      s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+      s.async = true;
+      s.onload = function () { resolve(); };
+      s.onerror = function () { reject(new Error("verification_unavailable")); };
+      document.head.appendChild(s);
+    });
+  }
+  function getTurnstileToken() {
+    return loadTurnstileConfig().then(function (cfg) {
+      if (!cfg.siteKey) return null; /* not connected */
+      return loadTurnstileScript().then(function () {
+        return new Promise(function (resolve, reject) {
+          if (turnstilePending) {
+            reject(new Error("Verification is already in progress. Please wait a moment."));
+            return;
+          }
+          var timer = setTimeout(function () {
+            turnstilePending = null;
+            reject(new Error("Verification timed out. Please try again."));
+          }, 30000);
+          turnstilePending = { resolve: resolve, reject: reject, timer: timer };
+          try {
+            if (turnstileWidgetId === null) {
+              var box = document.createElement("div");
+              box.id = "vaanijyam-turnstile";
+              box.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:9999";
+              document.body.appendChild(box);
+              turnstileWidgetId = window.turnstile.render(box, {
+                sitekey: cfg.siteKey,
+                appearance: "interaction-only",
+                execution: "execute",
+                callback: function (token) {
+                  var p = turnstilePending; turnstilePending = null;
+                  if (p) { clearTimeout(p.timer); p.resolve(token); }
+                },
+                "error-callback": function () {
+                  var p = turnstilePending; turnstilePending = null;
+                  if (p) { clearTimeout(p.timer);
+                    p.reject(new Error("Verification could not be completed. Please try again or message us on WhatsApp.")); }
+                },
+                "expired-callback": function () {
+                  if (turnstileWidgetId !== null) window.turnstile.reset(turnstileWidgetId);
+                }
+              });
+            } else {
+              window.turnstile.reset(turnstileWidgetId);
+            }
+            window.turnstile.execute(turnstileWidgetId);
+          } catch (e) {
+            var p2 = turnstilePending; turnstilePending = null;
+            if (p2) { clearTimeout(p2.timer);
+              p2.reject(new Error("Verification could not be completed. Please try again or message us on WhatsApp.")); }
+          }
+        });
+      });
+    });
+  }
+  function withTurnstile(payload) {
+    return getTurnstileToken().then(function (token) {
+      if (!token) return payload;
+      var copy = {};
+      Object.keys(payload || {}).forEach(function (k) { copy[k] = payload[k]; });
+      copy.turnstileToken = token;
+      return copy;
+    });
+  }
+
   /* ---- orders / leads: honest errors, caller decides the UI ---- */
   function postJson(path, payload, extraHeaders) {
     var headers = { "Content-Type": "application/json" };
@@ -247,11 +342,15 @@
     flush: flush,
     getCatalogue: getCatalogue,
     postOrder: function (payload, idempotencyKey) {
-      return postJson("/api/orders", payload, { "Idempotency-Key": idempotencyKey });
+      return withTurnstile(payload).then(function (body) {
+        return postJson("/api/orders", body, { "Idempotency-Key": idempotencyKey });
+      });
     },
     postLead: function (payload, idempotencyKey) {
-      return postJson("/api/leads", payload,
-        idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined);
+      return withTurnstile(payload).then(function (body) {
+        return postJson("/api/leads", body,
+          idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined);
+      });
     }
   };
 })();

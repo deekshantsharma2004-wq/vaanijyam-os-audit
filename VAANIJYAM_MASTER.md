@@ -1,0 +1,5 @@
+# VAANIJYAM_MASTER.md — Canonical Master (single source, no V2/V3/V4)
+Created 2026-12-10 from existing docs. Original master spec (ChatGPT Library) NOT accessible here; no access claimed. Git history is version record.
+Links: README.md, 00_AIM_GOAL_AND_OPERATIONS.md, CHATGPT_AUDIT_PROMPT.md, CLOUDFLARE_CONFIGURATION.md, docs/, backend/API_CONTRACT.md. Gap analysis: docs/2026-12-10/GAP_ANALYSIS_MASTER_2026-12-10.md + gap lanes 1-3 (included in pack refresh 2026-12-10, with fresh checker, benchmark, staging restore, runbook, lanes A-C).
+Sections: 1 Intent/business 2 Architecture (Pages/Worker/D1) 3 Modules 26 4 Data/finance rules 5 Security/roles (manager restricted safe-default pending founder policy) 6 Integrations honest statuses not_connected 7 AI Copilot deterministic, LLM connect-ready 8 Design (founder pick pending, compact) 9 Operations/runbook 10 Testing/evidence statuses 11 Launch gates A-H (1 PASS/5 FAIL/2 BLOCKED) 12 Risks P0-P3 13 Owner decision register 14 Definition of done/checker veto.
+Status categories: Implemented+Verified / Implemented Unverified / Partial / Missing / Blocked Owner / Blocked Client / Deferred. Never upgrade without evidence.

@@ -7,6 +7,18 @@
 
 const Core = globalThis.AdminCore;
 const SITE_ORIGIN = "https://vaanijyam.pages.dev";
+/* CORS allowlist (exact origins only, no wildcard): production site +
+   local dev servers. Bearer-token auth (no cookies), so a localhost
+   origin gains no credential access; it only lets a locally served
+   admin/storefront call the API during development. Any other origin
+   receives the production origin header and is blocked by the browser.
+   Keep in sync with API_CONTRACT.md. */
+const CORS_ALLOWED_ORIGINS = new Set([
+  SITE_ORIGIN,
+  "http://localhost:8000", "http://127.0.0.1:8000",
+  "http://localhost:8080", "http://127.0.0.1:8080",
+  "http://localhost:5500", "http://127.0.0.1:5500",
+]);
 const CATALOGUE_URL = SITE_ORIGIN + "/data/products.json";
 
 /* state collection -> table + extracted columns */
@@ -39,6 +51,7 @@ const COLLECTIONS = {
   vendors:       { table: "vendors",          cols: r => ({ name: r.name }) },
   purchaseOrders:{ table: "purchases",        cols: r => ({ vendor_id: r.vendorId, status: r.status }) },
   backupLog:     { table: "backup_log",       cols: () => ({}) },
+  dayCloses:     { table: "day_closes",       cols: r => ({ date: r.date, status: r.variance === 0 ? "closed" : "closed-variance" }) },
 };
 const FINANCE_KINDS = { payments: "payment", expenses: "expense" };
 
@@ -67,7 +80,7 @@ function timingSafeEqual(a, b) {
 }
 function corsHeaders(req) {
   const origin = req.headers.get("Origin") || "";
-  const allowed = origin === SITE_ORIGIN;
+  const allowed = CORS_ALLOWED_ORIGINS.has(origin);
   return {
     "Access-Control-Allow-Origin": allowed ? origin : SITE_ORIGIN,
     "Access-Control-Allow-Methods": "GET,POST,PUT,OPTIONS",
@@ -86,6 +99,25 @@ function json(req, status, obj, extraHeaders) {
     ...corsHeaders(req), ...(extraHeaders || {}) } });
 }
 function fail(req, status, error) { return json(req, status, { ok: false, error }); }
+/* Structured logs (monitoring): one JSON line, whitelisted fields only.
+   Never log error messages, bodies, emails, phones, IPs, tokens or record
+   ids — path is reduced to its route pattern first. Worker logs are the
+   api-error source until an external error tracker is connected. */
+function routePattern(path) {
+  return String(path || "").replace(/\/api\/admin\/snapshot\/[^/]+/g, "/api/admin/snapshot/:id");
+}
+function logEvent(level, event, fields) {
+  const out = { ts: nowIso(), level, event };
+  for (const k of ["method", "status", "code", "stage"]) {
+    const v = fields && fields[k];
+    if (v != null && /^[A-Za-z0-9_.-]+$/.test(String(v))) out[k] = v;
+  }
+  if (fields && fields.path) out.path = routePattern(fields.path);
+  const line = JSON.stringify(out);
+  if (level === "error") console.error(line);
+  else if (level === "warn") console.warn(line);
+  else console.log(line);
+}
 async function readBody(req, maxBytes) {
   const max = maxBytes || 3_000_000;
   const len = parseInt(req.headers.get("Content-Length") || "0", 10);
@@ -101,16 +133,86 @@ async function readBody(req, maxBytes) {
   }
   return parsed;
 }
-async function rateLimit(db, req, kind, limit, windowMs) {
-  const ip = req.headers.get("CF-Connecting-IP") || "unknown";
+async function rateLimit(db, req, kind, limit, windowMs, keyOverride) {
+  await ensureBackendSchema(db); // migration-safe table/index creation
+  const ip = keyOverride || req.headers.get("CF-Connecting-IP") || "unknown";
   const since = Date.now() - windowMs;
-  await db.prepare("CREATE TABLE IF NOT EXISTS rate_limits (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, ip TEXT, at INTEGER)").run();
   const ins = await db.prepare(
     "INSERT INTO rate_limits(kind,ip,at) SELECT ?,?,? WHERE (SELECT COUNT(*) FROM rate_limits WHERE kind=? AND ip=? AND at>?) < ?"
   ).bind(kind, ip, Date.now(), kind, ip, since, limit).run();
   return !!(ins.meta && ins.meta.changes === 1);
 }
+/* Retention cleanup. Primary driver is scheduled() on the hourly cron
+   (see bottom); the events janitor also calls it opportunistically so
+   cleanup does not depend on storefront traffic alone. Windows:
+   rate_limits 7d (limits look back at most 1h; IPs/phone-hashes are not
+   kept longer), login_attempts 30d (security review), expired sessions
+   immediately, idempotency_keys 30d. */
+const RATE_LIMIT_RETENTION_MS = 7 * 24 * 3600 * 1000;
+const LOGIN_ATTEMPT_RETENTION_MS = 30 * 24 * 3600 * 1000;
+const IDEMPOTENCY_RETENTION_MS = 30 * 24 * 3600 * 1000;
+async function cleanupRetention(db, nowMs) {
+  const now = nowMs || Date.now();
+  await ensureBackendSchema(db);
+  const del = async (sql, bind) => {
+    const r = await db.prepare(sql).bind(bind).run();
+    return (r.meta && r.meta.changes) || 0;
+  };
+  return {
+    rateLimits: await del("DELETE FROM rate_limits WHERE at<?", now - RATE_LIMIT_RETENTION_MS),
+    loginAttempts: await del("DELETE FROM login_attempts WHERE at<?", now - LOGIN_ATTEMPT_RETENTION_MS),
+    sessions: await del("DELETE FROM sessions WHERE expires_at<?", now),
+    idempotencyKeys: await del("DELETE FROM idempotency_keys WHERE created_at<?",
+      new Date(now - IDEMPOTENCY_RETENTION_MS).toISOString()),
+  };
+}
 const cap = (v, n) => (v == null ? "" : String(v)).trim().slice(0, n);
+const clone = (v) => JSON.parse(JSON.stringify(v));
+function canonicalJson(v) {
+  if (Array.isArray(v)) return "[" + v.map(canonicalJson).join(",") + "]";
+  if (v && typeof v === "object")
+    return "{" + Object.keys(v).sort().map(k => JSON.stringify(k) + ":" + canonicalJson(v[k])).join(",") + "}";
+  return JSON.stringify(v);
+}
+async function bodyHashOf(b) {
+  const copy = { ...b }; delete copy.turnstileToken; // tokens rotate per attempt
+  return sha256Hex(canonicalJson(copy));
+}
+/* Turnstile is connect-ready, not faked: enforcement starts only when the
+   owner sets TURNSTILE_SECRET_KEY (Worker secret) AND TURNSTILE_SITE_KEY
+   (Worker plain-text var, public by design, served via GET /api/config so
+   the storefront widget needs no code edit). Until then orders/leads rely
+   on per-IP + per-phone limits and the COD reservation TTL, and
+   /api/health + /api/config honestly report "not_connected" (neither set)
+   or "partially_configured" (only one set — if the secret alone is set,
+   enforcement is ON and checkout will fail until the site key is set, so
+   set the site key FIRST; see RUNBOOK_2026-12-10.md). */
+function turnstileSecret(env) {
+  return (env && (env.TURNSTILE_SECRET_KEY || env.TURNSTILE_SECRET)) || null;
+}
+function turnstileSiteKey(env) {
+  return (env && env.TURNSTILE_SITE_KEY) || null;
+}
+function turnstileStatus(env) {
+  const secret = !!turnstileSecret(env), siteKey = !!turnstileSiteKey(env);
+  if (secret && siteKey) return "connected";
+  if (secret || siteKey) return "partially_configured";
+  return "not_connected";
+}
+async function verifyTurnstile(env, req, b) {
+  const secret = turnstileSecret(env);
+  if (!secret) return { connected: false, ok: true };
+  const token = cap(b && b.turnstileToken, 4096) || req.headers.get("CF-Turnstile-Response") || "";
+  if (!token) return { connected: true, ok: false };
+  try {
+    const form = new URLSearchParams({ secret, response: token });
+    const ip = req.headers.get("CF-Connecting-IP"); if (ip) form.set("remoteip", ip);
+    const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify",
+      { method: "POST", body: form });
+    const out = await res.json().catch(() => ({}));
+    return { connected: true, ok: out.success === true };
+  } catch { return { connected: true, ok: false }; }
+}
 
 /* ---------------- state <-> D1 ---------------- */
 async function metaGet(db, key) {
@@ -124,7 +226,7 @@ async function loadCollection(db, table, orderBy) {
   const { results } = await db.prepare(`SELECT data FROM ${table} ${orderBy || ""}`).all();
   return results.map(r => JSON.parse(r.data));
 }
-async function loadState(db, only) {
+async function loadStateOnce(db, only) {
   const state = { version: 1, today: istToday(), currentActor: "Admin", messagingPaused: false, settings: {}, seq: {} };
   for (const [name, def] of Object.entries(COLLECTIONS)) {
     state[name] = (!only || only.includes(name)) ? await loadCollection(db, def.table) : [];
@@ -139,21 +241,73 @@ async function loadState(db, only) {
     : [];
   const settingsRow = await db.prepare("SELECT data FROM settings WHERE id='main'").first();
   if (settingsRow) state.settings = JSON.parse(settingsRow.data);
-  const seq = await metaGet(db, "seq"); if (seq) state.seq = JSON.parse(seq);
-  const today = await metaGet(db, "today"); if (today) state.today = today;
-  const mp = await metaGet(db, "messagingPaused"); state.messagingPaused = mp === "1";
-  const version = parseInt((await metaGet(db, "stateVersion")) || "0", 10);
+  const metaRows = await db.prepare(
+    "SELECT key,value FROM meta WHERE key IN ('seq','today','messagingPaused','stateVersion')").all();
+  const meta = {}; for (const r of metaRows.results) meta[r.key] = r.value;
+  if (meta.seq) state.seq = JSON.parse(meta.seq);
+  if (meta.today) state.today = meta.today;
+  state.messagingPaused = meta.messagingPaused === "1";
+  const version = parseInt(meta.stateVersion || "0", 10);
   return { state, version };
+}
+/* Torn-read guard (Lane E): a load is ~35 separate D1 queries, so a
+   version-bumping save committing mid-load would otherwise return a
+   mix of two versions labelled as one (admin GET, snapshot, export).
+   Version-sandwich: read stateVersion before and after the load; the
+   load is accepted only when before == loaded == after (stateVersion
+   is monotonic, so it cannot move away and come back). On a move,
+   retry the whole load, bounded; after 3 torn attempts fail honestly
+   with 409 state_conflict instead of serving a torn mix. Events do
+   not bump stateVersion (storefront traffic must not conflict admin
+   saves); their seq+rows commit in one guarded batch (handleEvents),
+   so a batch landing mid-load can only leave seq ahead of the events
+   slice (ids reserved, never reused) — admin PUT restores server
+   events and merges seq by max, so nothing is lost or duplicated. */
+const LOAD_STATE_MAX_ATTEMPTS = 3;
+async function loadState(db, only) {
+  for (let attempt = 1; attempt <= LOAD_STATE_MAX_ATTEMPTS; attempt++) {
+    const before = parseInt((await metaGet(db, "stateVersion")) || "0", 10);
+    const loaded = await loadStateOnce(db, only);
+    const after = parseInt((await metaGet(db, "stateVersion")) || "0", 10);
+    if (before === loaded.version && after === loaded.version) return loaded;
+  }
+  throw conflictError("Workspace changed while loading. Please retry.");
 }
 function recordId(name, r, i) {
   if (r && r.id != null) return String(r.id);
   return name + "-" + i;
 }
-async function syncCollection(db, table, records, colsFn, extra) {
-  const existing = await db.prepare(`SELECT id,data FROM ${table}`).all();
-  const old = new Map(existing.results.map(r => [r.id, r.data]));
+/* Atomic save (P0-1): the full diff for a save is built in memory against
+   the state the caller loaded, then executed as ONE D1 batch() — D1 batch
+   is a transaction, so a failure mid-save rolls back every collection,
+   the version bump and any extra statements (e.g. idempotency finalize)
+   together. The CAS + write-lock fencing check is a guard statement
+   INSIDE the batch: it inserts 0 into a CHECK(x=1) table when the
+   version moved or the lock was lost, aborting the whole transaction.
+   Diffing against the loaded state also removes the old per-collection
+   re-SELECT (one PUT was ~70 D1 queries). Callers must pass `current`
+   (the pre-mutation loaded state) so deletions are computed correctly. */
+let backendSchemaReady = null;
+function ensureBackendSchema(db) {
+  if (!backendSchemaReady) {
+    backendSchemaReady = (async () => {
+      await db.prepare("CREATE TABLE IF NOT EXISTS cas_guard (x INTEGER CHECK(x=1))").run();
+      await db.prepare("CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, created_by TEXT, state_version INTEGER, bytes INTEGER, sha256 TEXT, data TEXT NOT NULL)").run();
+      await db.prepare("CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at)").run();
+      await db.prepare("CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at)").run();
+      await db.prepare("CREATE TABLE IF NOT EXISTS day_closes (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, date TEXT, status TEXT, data TEXT NOT NULL, updated_at TEXT)").run();
+      await db.prepare("CREATE TABLE IF NOT EXISTS rate_limits (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, ip TEXT, at INTEGER)").run();
+      await db.prepare("CREATE INDEX IF NOT EXISTS idx_rate_limits_kind_ip_at ON rate_limits(kind, ip, at)").run();
+      await db.prepare("CREATE INDEX IF NOT EXISTS idx_rate_limits_at ON rate_limits(at)").run();
+    })().catch(e => { backendSchemaReady = null; throw e; });
+  }
+  return backendSchemaReady;
+}
+function diffStatements(db, table, currentRecords, records, colsFn, extra) {
+  const old = new Map();
+  (currentRecords || []).forEach((r, i) => old.set(recordId(table, r, i), JSON.stringify(r)));
   const stmts = []; const seen = new Set();
-  records.forEach((r, i) => {
+  (records || []).forEach((r, i) => {
     const id = recordId(table, r, i); seen.add(id);
     const data = JSON.stringify(r);
     if (old.get(id) === data) return;
@@ -166,60 +320,118 @@ async function syncCollection(db, table, records, colsFn, extra) {
   for (const id of old.keys()) {
     if (!seen.has(id)) stmts.push(db.prepare(`DELETE FROM ${table} WHERE id=?`).bind(id));
   }
-  for (let i = 0; i < stmts.length; i += 100) await db.batch(stmts.slice(i, i + 100));
-  return stmts.length;
+  return stmts;
 }
-async function saveState(db, state, only) {
+function conflictError(message) {
+  const e = new Error(message || "Workspace changed. Please retry.");
+  e.status = 409; e.code = "state_conflict"; e.definitiveRollback = true;
+  return e;
+}
+async function saveStateAtomic(db, state, opts = {}) {
+  await ensureBackendSchema(db);
+  const only = opts.only || null;
+  const current = opts.current || {};
+  const stmts = [];
+  // Guard first: CAS version + lock fencing, inside the transaction.
+  const conds = [], condBinds = [];
+  if (opts.expectedVersion != null) {
+    conds.push("(SELECT value FROM meta WHERE key='stateVersion')=?");
+    condBinds.push(String(opts.expectedVersion));
+  }
+  if (opts.lockToken) {
+    conds.push("EXISTS(SELECT 1 FROM meta WHERE key='writeLock' AND substr(value,1,?)=? AND CAST(substr(value,?) AS INTEGER)>?)");
+    condBinds.push(opts.lockToken.length, opts.lockToken, opts.lockToken.length + 2, Date.now());
+  }
+  if (conds.length)
+    stmts.push(db.prepare(`INSERT INTO cas_guard(x) SELECT CASE WHEN ${conds.join(" AND ")} THEN 1 ELSE 0 END`).bind(...condBinds));
   for (const [name, def] of Object.entries(COLLECTIONS)) {
     if (only && !only.includes(name)) continue;
-    await syncCollection(db, def.table, Array.isArray(state[name]) ? state[name] : [], def.cols);
+    stmts.push(...diffStatements(db, def.table, current[name], state[name], def.cols));
   }
-  // finance entries (payments + expenses in one table)
-  const finRecords = [
-    ...(state.payments || []).map(r => ({ ...r, __kind: "payment" })),
-    ...(state.expenses || []).map(r => ({ ...r, __kind: "expense" })),
-  ];
-  if (!only || only.includes("payments") || only.includes("expenses"))
-  await syncCollection(db, "finance_entries", finRecords, r => ({
-    kind: r.__kind, order_id: r.orderId || null, amount: r.amount, status: r.status || r.category || null, at: r.at || null,
-  }));
-  // audit log (entries have no id; seq preserves order)
-  const auditRecords = (state.audit || []).map((r, i) => ({ ...r, id: "AUD-" + (i + 1) }));
-  if (!only || only.includes("audit"))
-  await syncCollection(db, "audit_log", auditRecords, r => ({
-    seq: parseInt(r.id.slice(4), 10), actor: r.actor, action: r.action, ref: r.ref, at: r.at,
-  }));
-  // derived: variants, order_items, messages
-  const variants = [];
-  for (const p of state.products || []) for (const s of p.sizes || [])
-    variants.push({ id: p.id + "::" + s.size, productId: p.id, size: s.size, price: s.price });
-  if (!only || only.includes("products"))
-  await syncCollection(db, "variants", variants, r => ({ product_id: r.productId, size: r.size, price: r.price }));
-  const items = [];
-  for (const o of state.orders || []) (o.items || []).forEach((it, i) =>
-    items.push({ id: o.id + "::" + i, orderId: o.id, ...it }));
-  if (!only || only.includes("orders"))
-  await syncCollection(db, "order_items", items, r => ({ order_id: r.orderId, product_id: r.productId, size: r.size, qty: r.qty, unit_price: r.unitPrice }));
-  const messages = [];
-  for (const c of state.chats || []) (c.messages || []).forEach((m, i) =>
-    messages.push({ id: c.id + "::" + i, conversationId: c.id, ...m }));
-  if (!only || only.includes("chats"))
-  await syncCollection(db, "messages", messages, r => ({ conversation_id: r.conversationId, sender: r.from }));
-  await db.prepare("INSERT INTO settings(id,demo,data,updated_at) VALUES('main',0,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at")
-    .bind(JSON.stringify(state.settings || {}), nowIso()).run();
-  await metaSet(db, "seq", JSON.stringify(state.seq || {}));
-  await metaSet(db, "today", state.today || istToday());
-  await metaSet(db, "messagingPaused", state.messagingPaused ? "1" : "0");
-}
-async function bumpVersion(db) {
-  const v = parseInt((await metaGet(db, "stateVersion")) || "0", 10) + 1;
-  await metaSet(db, "stateVersion", v);
-  return v;
-}
-async function casVersion(db, expected) {
-  const r = await db.prepare("UPDATE meta SET value=? WHERE key='stateVersion' AND value=?")
-    .bind(String(expected + 1), String(expected)).run();
-  return !!(r.meta && r.meta.changes === 1);
+  // Finance: diff per kind so a payments-only save can never delete expenses.
+  for (const [name, kind] of Object.entries(FINANCE_KINDS)) {
+    if (only && !only.includes(name)) continue;
+    const tag = r => ({ ...r, __kind: kind });
+    stmts.push(...diffStatements(db, "finance_entries",
+      (current[name] || []).map(tag), (state[name] || []).map(tag),
+      r => ({ kind: r.__kind, order_id: r.orderId || null, amount: r.amount, status: r.status || r.category || null, at: r.at || null })));
+  }
+  if (!only || only.includes("audit")) {
+    const tagAudit = list => (list || []).map((r, i) => ({ ...r, id: "AUD-" + (i + 1) }));
+    stmts.push(...diffStatements(db, "audit_log", tagAudit(current.audit), tagAudit(state.audit),
+      r => ({ seq: parseInt(r.id.slice(4), 10), actor: r.actor, action: r.action, ref: r.ref, at: r.at })));
+  }
+  const derived = (parent, build) => {
+    if (only && !only.includes(parent)) return [];
+    return [build(current), build(state)];
+  };
+  let pair = derived("products", st => (st.products || []).flatMap(p =>
+    (p.sizes || []).map(sz => ({ id: p.id + "::" + sz.size, productId: p.id, size: sz.size, price: sz.price }))));
+  if (pair.length) stmts.push(...diffStatements(db, "variants", pair[0], pair[1],
+    r => ({ product_id: r.productId, size: r.size, price: r.price })));
+  pair = derived("orders", st => (st.orders || []).flatMap(o =>
+    (o.items || []).map((it, i) => ({ id: o.id + "::" + i, orderId: o.id, ...it }))));
+  if (pair.length) stmts.push(...diffStatements(db, "order_items", pair[0], pair[1],
+    r => ({ order_id: r.orderId, product_id: r.productId, size: r.size, qty: r.qty, unit_price: r.unitPrice })));
+  pair = derived("chats", st => (st.chats || []).flatMap(c =>
+    (c.messages || []).map((m, i) => ({ id: c.id + "::" + i, conversationId: c.id, ...m }))));
+  if (pair.length) stmts.push(...diffStatements(db, "messages", pair[0], pair[1],
+    r => ({ conversation_id: r.conversationId, sender: r.from })));
+  if (JSON.stringify(current.settings || null) !== JSON.stringify(state.settings || null) || !opts.current)
+    stmts.push(db.prepare("INSERT INTO settings(id,demo,data,updated_at) VALUES('main',0,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,updated_at=excluded.updated_at")
+      .bind(JSON.stringify(state.settings || {}), nowIso()));
+  const saveNonce = uid("save_");
+  const metaWrites = {
+    lastSaveNonce: saveNonce,
+    seq: JSON.stringify(state.seq || {}),
+    today: state.today || istToday(),
+    messagingPaused: state.messagingPaused ? "1" : "0",
+    ...(opts.metaExtra || {}),
+  };
+  if (opts.expectedVersion != null) {
+    stmts.push(db.prepare("UPDATE meta SET value=? WHERE key='stateVersion' AND value=?")
+      .bind(String(opts.expectedVersion + 1), String(opts.expectedVersion)));
+  } else if (opts.setVersion != null) {
+    metaWrites.stateVersion = String(opts.setVersion);
+  }
+  for (const [k, v] of Object.entries(metaWrites))
+    stmts.push(db.prepare("INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").bind(k, String(v)));
+  for (const st of opts.extraStmts || []) stmts.push(st);
+  if (conds.length) stmts.push(db.prepare("DELETE FROM cas_guard"));
+  // Lock heartbeat: extend our lease right before commit; if another
+  // writer took over — or our lease already expired — abort before
+  // touching anything. The expiry condition matters: an expired
+  // holder must not resurrect its lease after a successor may have
+  // legitimately taken over (Lane E).
+  if (opts.lockToken) {
+    const hbNow = Date.now();
+    const hb = await db.prepare("UPDATE meta SET value=? WHERE key='writeLock' AND substr(value,1,?)=? AND CAST(substr(value,?) AS INTEGER)>?")
+      .bind(opts.lockToken + "|" + (hbNow + 30000), opts.lockToken.length, opts.lockToken,
+        opts.lockToken.length + 2, hbNow).run();
+    if (!hb.meta || hb.meta.changes !== 1) throw conflictError("Workspace lock was lost. Please retry.");
+  }
+  try {
+    await db.batch(stmts);
+  } catch (e) {
+    // Batch is transactional: either everything committed or nothing did.
+    // The save nonce written inside the batch tells us which: present =
+    // committed despite the error (treat as success); absent = definitive
+    // rollback, and a moved version / lost lock means the guard aborted us.
+    const nonce = await metaGet(db, "lastSaveNonce").catch(() => null);
+    if (nonce === saveNonce)
+      return { version: opts.expectedVersion != null ? opts.expectedVersion + 1 : (opts.setVersion ?? null), statements: stmts.length, recoveredCommit: true };
+    if (opts.expectedVersion != null) {
+      const now = parseInt((await metaGet(db, "stateVersion").catch(() => null)) || "-1", 10);
+      if (now !== opts.expectedVersion) throw conflictError();
+      if (opts.lockToken) {
+        const lock = await metaGet(db, "writeLock").catch(() => null);
+        if (!lock || !lock.startsWith(opts.lockToken)) throw conflictError();
+      }
+    }
+    e.atomicSaveFailed = true;
+    throw e;
+  }
+  return { version: opts.expectedVersion != null ? opts.expectedVersion + 1 : (opts.setVersion ?? null), statements: stmts.length };
 }
 async function withWriteLock(db, fn) {
   await db.prepare("INSERT OR IGNORE INTO meta(key,value) VALUES('writeLock','')").run();
@@ -231,28 +443,296 @@ async function withWriteLock(db, fn) {
     const expiry = cur && cur.includes("|") ? parseInt(cur.split("|")[1], 10) : 0;
     if (!cur || expiry < now) {
       const r = await db.prepare("UPDATE meta SET value=? WHERE key='writeLock' AND value=?")
-        .bind(token + "|" + (now + 20000), cur || "").run();
+        .bind(token + "|" + (now + 30000), cur || "").run();
       if (r.meta && r.meta.changes === 1) break;
     }
     if (Date.now() > deadline) { const e = new Error("Workspace is busy. Please try again in a moment."); e.status = 409; throw e; }
     await new Promise(res => setTimeout(res, 60));
   }
-  try { return await fn(); }
+  /* Periodic heartbeat (Lane E): long holds (full-state load, snapshot,
+     export) must not silently outlive the 30s lease and let a successor
+     in mid-operation. Every 10s extend to now+30s, but ONLY while the
+     row still carries our token AND an unexpired lease — an expired
+     holder can never resurrect itself. If the heartbeat finds the lock
+     gone, it does nothing; the commit-time fencing guards
+     (saveStateAtomic / events batch / snapshot insert) then abort the
+     stale holder honestly. Interval is always cleared before release;
+     a heartbeat already in flight at release cannot match afterwards
+     (lock cleared or a successor's different token). */
+  const heartbeat = setInterval(() => {
+    const hbNow = Date.now();
+    db.prepare("UPDATE meta SET value=? WHERE key='writeLock' AND substr(value,1,?)=? AND CAST(substr(value,?) AS INTEGER)>?")
+      .bind(token + "|" + (hbNow + 30000), token.length, token, token.length + 2, hbNow)
+      .run().catch(() => {});
+  }, 10000);
+  try { return await fn(token); }
   finally {
-    const cur = await metaGet(db, "writeLock");
-    if (cur && cur.startsWith(token)) await metaSet(db, "writeLock", "");
+    clearInterval(heartbeat);
+    await db.prepare("UPDATE meta SET value='' WHERE key='writeLock' AND substr(value,1,?)=?")
+      .bind(token.length, token).run().catch(() => {});
   }
 }
 async function ensureSeed(db) {
   if (await metaGet(db, "seeded")) return;
-  const res = await fetch(CATALOGUE_URL);
-  if (!res.ok) throw new Error("Catalogue fetch failed: " + res.status);
-  const catalogue = await res.json();
-  const state = Core.seedState(catalogue);
+  await withWriteLock(db, async (lockToken) => {
+    if (await metaGet(db, "seeded")) return;
+    const res = await fetch(CATALOGUE_URL);
+    if (!res.ok) throw new Error("Catalogue fetch failed: " + res.status);
+    const catalogue = await res.json();
+    const state = Core.seedState(catalogue);
+    state.today = istToday();
+    await saveStateAtomic(db, state, { current: {}, lockToken, setVersion: 1, metaExtra: { seeded: nowIso() } });
+  });
+}
+
+/* ---- COD reservation TTL (P0-3) ----
+   Unverified website COD orders auto-cancel after 48h and release their
+   reservation (via core cancel, so ledger/credit rules stay identical).
+   Only orders carrying reservationExpiresAt (placed after this fix) are
+   swept — legacy orders are never silently cancelled. Sweep runs before
+   order placement / catalogue / admin load when expired orders exist,
+   via POST /api/admin/cod-expiry/run, and from scheduled() if a cron
+   trigger is configured at deploy. */
+const COD_RESERVATION_TTL_MS = 48 * 3600 * 1000;
+const COD_MAX_ACTIVE_UNVERIFIED_PER_PHONE = 3;
+const COD_ORDERS_PER_PHONE_PER_HOUR = 5;
+function isExpiredCod(o, nowMs) {
+  return o && !o.demo && o.paymentMethod === "COD" && o.status === "new" &&
+    !o.codVerified && o.reservationExpiresAt && Date.parse(o.reservationExpiresAt) < nowMs;
+}
+async function expiredCodExists(db) {
+  const rows = await db.prepare("SELECT data FROM orders WHERE status='new'").all();
+  const nowMs = Date.now();
+  return rows.results.some(r => { try { return isExpiredCod(JSON.parse(r.data), nowMs); } catch { return false; } });
+}
+async function sweepExpiredCodLocked(db, lockToken) {
+  if (!(await expiredCodExists(db))) return { expired: [] };
+  const { state, version } = await loadState(db,
+    ["orders", "ledger", "audit", "credits", "payments", "shipments"]);
+  const current = clone(state);
   state.today = istToday();
-  await saveState(db, state);
-  await metaSet(db, "seeded", nowIso());
-  await metaSet(db, "stateVersion", "1");
+  state.currentActor = "System";
+  const nowMs = Date.now();
+  const expired = [];
+  for (const o of [...state.orders]) {
+    if (!isExpiredCod(o, nowMs)) continue;
+    const res = Core.transitionOrder(state, o.id, "cancel");
+    if (!res.ok) continue;
+    o.timeline = o.timeline || [];
+    o.timeline.push({ at: state.today, event: "Auto-cancelled — COD not verified within 48 hours; stock reservation released" });
+    state.audit.push({ at: state.today, actor: "System", action: "cod_reservation_expired", ref: o.id,
+      detail: "Unverified COD reservation expired after 48 hours; order auto-cancelled and stock released" });
+    expired.push(o.id);
+  }
+  if (!expired.length) return { expired };
+  await saveStateAtomic(db, state, {
+    only: ["orders", "ledger", "audit", "credits", "payments", "shipments"],
+    current, expectedVersion: version, lockToken,
+  });
+  return { expired };
+}
+async function sweepExpiredCod(db) {
+  if (!(await expiredCodExists(db))) return { expired: [] };
+  return withWriteLock(db, token => sweepExpiredCodLocked(db, token));
+}
+
+/* ---- server-side snapshot/backup (owner-only) ---- */
+/* Fencing (Lane E): callers hold the write lock and pass its token.
+   The insert itself is guarded atomically — it lands only if
+   stateVersion is still the loaded version AND the lock row still
+   carries our unexpired token at insert time. A holder whose lease
+   expired mid-load (successor may have written since) therefore
+   cannot store a stale snapshot labelled current; it gets an honest
+   409 and no snapshot row. loadState's version-sandwich already
+   guarantees the loaded mix is one version. */
+async function createSnapshot(db, createdBy, lockToken) {
+  await ensureBackendSchema(db);
+  const { state, version } = await loadState(db);
+  const exportedAt = nowIso();
+  const data = JSON.stringify({ exportedAt, version, state });
+  const id = uid("SNAP-");
+  const sha = await sha256Hex(data);
+  const conds = ["COALESCE((SELECT value FROM meta WHERE key='stateVersion'),'0')=?"];
+  const condBinds = [String(version)];
+  if (lockToken) {
+    conds.push("EXISTS(SELECT 1 FROM meta WHERE key='writeLock' AND substr(value,1,?)=? AND CAST(substr(value,?) AS INTEGER)>?)");
+    condBinds.push(lockToken.length, lockToken, lockToken.length + 2, Date.now());
+  }
+  const ins = await db.prepare(
+    `INSERT INTO snapshots(id,created_at,created_by,state_version,bytes,sha256,data) SELECT ?,?,?,?,?,?,? WHERE ${conds.join(" AND ")}`)
+    .bind(id, exportedAt, createdBy || "owner", version, data.length, sha, data, ...condBinds).run();
+  if (!ins.meta || ins.meta.changes !== 1)
+    throw conflictError("Workspace changed while creating the snapshot. Please retry.");
+  await db.prepare("DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY created_at DESC LIMIT 10)").run()
+    .catch(() => {});
+  return { id, createdAt: exportedAt, createdBy: createdBy || "owner", version, bytes: data.length, sha256: sha };
+}
+
+/* ---- monitoring / alerting (Lane B) ----
+   GET /api/admin/monitoring (owner/manager) evaluates the thresholds
+   below from live records — counts/ages/bytes only, no PII. scheduled()
+   re-evaluates hourly and, ONLY if the owner has set ALERT_WEBHOOK_URL
+   (Worker secret/var, https), POSTs active warn/critical alert codes to
+   it (throttled: same alert set at most once/hour). Until that env is
+   set, owner notification is honestly "not_connected" everywhere it is
+   reported — nothing is faked. API 5xx tracking likewise stays
+   not_connected until an external monitor/error tracker watches
+   /api/health + Worker logs; the structured logEvent lines are its feed. */
+const ALERT_THRESHOLDS = {
+  backupStaleWarnHours: 25, backupStaleCriticalHours: 48,
+  statePayloadWarnBytes: 4_000_000, statePayloadCriticalBytes: 5_500_000,
+  loginFailuresWarn15m: 10, loginFailuresCritical60m: 30,
+  paymentMismatchCriticalCount: 1, stockInconsistencyCriticalCount: 1,
+  codUnverifiedExpiringWarnCount: 1,
+};
+function alertWebhookUrl(env) {
+  const raw = env && env.ALERT_WEBHOOK_URL;
+  if (!raw) return null;
+  try { const u = new URL(raw); return u.protocol === "https:" ? raw : null; }
+  catch { return null; }
+}
+function ownerNotificationStatus(env) {
+  if (alertWebhookUrl(env)) return "connected";
+  return env && env.ALERT_WEBHOOK_URL ? "partially_configured" : "not_connected";
+}
+async function monitoringReport(db, env) {
+  await ensureBackendSchema(db);
+  const { state, version } = await loadState(db);
+  const fullStateBytes = JSON.stringify(state).length;
+  const snapRow = await db.prepare(
+    "SELECT COUNT(*) AS n, MAX(created_at) AS latest FROM snapshots").first();
+  const snapshotAgeHours = snapRow && snapRow.latest
+    ? Math.round(((Date.now() - Date.parse(snapRow.latest)) / 3600000) * 10) / 10 : null;
+  const loginFail = async (windowMs) => {
+    const r = await db.prepare(
+      "SELECT COUNT(*) AS n FROM login_attempts WHERE success=0 AND at>?")
+      .bind(Date.now() - windowMs).first();
+    return r ? r.n : 0;
+  };
+  const loginFailures15m = await loginFail(15 * 60 * 1000);
+  const loginFailures60m = await loginFail(60 * 60 * 1000);
+  const orderIds = new Set((state.orders || []).map(o => o.id));
+  const orphanPayments = (state.payments || []).filter(p => p.orderId && !orderIds.has(p.orderId)).length;
+  const negativeCredits = (state.credits || []).filter(c => (c.balance != null ? c.balance : c.amount) < 0).length;
+  let finance = null;
+  try { finance = Core.financeSummary(state); } catch { finance = null; }
+  const balances = Core.ledgerBalances ? Core.ledgerBalances(state) : {};
+  let negativeAvailable = 0, negativeReserved = 0;
+  for (const b of Object.values(balances)) {
+    if (b.available < 0) negativeAvailable++;
+    if (b.reserved < 0) negativeReserved++;
+  }
+  const codExpiringSoon = (state.orders || []).filter(o =>
+    !o.demo && o.paymentMethod === "COD" && o.status === "new" && !o.codVerified &&
+    o.reservationExpiresAt && Date.parse(o.reservationExpiresAt) < Date.now() + 24 * 3600 * 1000).length;
+  const T = ALERT_THRESHOLDS;
+  const alerts = [];
+  const add = (code, severity, status, value, threshold) =>
+    alerts.push({ code, severity, status, value, threshold });
+  add("backup_stale",
+    snapshotAgeHours === null || snapshotAgeHours > T.backupStaleCriticalHours ? "critical"
+      : snapshotAgeHours > T.backupStaleWarnHours ? "warn" : "ok",
+    snapshotAgeHours === null || snapshotAgeHours > T.backupStaleWarnHours ? "alert" : "ok",
+    snapshotAgeHours, T.backupStaleWarnHours);
+  add("state_payload_large",
+    fullStateBytes > T.statePayloadCriticalBytes ? "critical"
+      : fullStateBytes > T.statePayloadWarnBytes ? "warn" : "ok",
+    fullStateBytes > T.statePayloadWarnBytes ? "alert" : "ok",
+    fullStateBytes, T.statePayloadWarnBytes);
+  add("suspicious_login",
+    loginFailures60m >= T.loginFailuresCritical60m ? "critical"
+      : loginFailures15m >= T.loginFailuresWarn15m ? "warn" : "ok",
+    loginFailures60m >= T.loginFailuresCritical60m ||
+      loginFailures15m >= T.loginFailuresWarn15m ? "alert" : "ok",
+    loginFailures15m, T.loginFailuresWarn15m);
+  const paymentMismatch = orphanPayments + negativeCredits;
+  add("payment_mismatch", paymentMismatch >= T.paymentMismatchCriticalCount ? "critical" : "ok",
+    paymentMismatch >= T.paymentMismatchCriticalCount ? "alert" : "ok",
+    paymentMismatch, T.paymentMismatchCriticalCount);
+  const stockInconsistency = negativeAvailable + negativeReserved;
+  add("stock_inconsistency", stockInconsistency >= T.stockInconsistencyCriticalCount ? "critical" : "ok",
+    stockInconsistency >= T.stockInconsistencyCriticalCount ? "alert" : "ok",
+    stockInconsistency, T.stockInconsistencyCriticalCount);
+  add("cod_unverified_expiring", codExpiringSoon >= T.codUnverifiedExpiringWarnCount ? "warn" : "ok",
+    codExpiringSoon >= T.codUnverifiedExpiringWarnCount ? "alert" : "ok",
+    codExpiringSoon, T.codUnverifiedExpiringWarnCount);
+  add("api_errors", "info", "not_connected", null, null);
+  add("owner_notification", "info", ownerNotificationStatus(env), null, null);
+  return {
+    generatedAt: nowIso(), stateVersion: version, fullStateBytes,
+    snapshot: { count: snapRow ? snapRow.n : 0, latestAt: snapRow ? snapRow.latest : null,
+      ageHours: snapshotAgeHours },
+    loginFailures: { last15m: loginFailures15m, last60m: loginFailures60m },
+    checks: { orphanPayments, negativeCredits, negativeAvailable, negativeReserved,
+      codUnverifiedExpiringSoon: codExpiringSoon,
+      refundsPendingCount: finance ? finance.refundsPendingCount : null,
+      oldestRefundAgeDays: finance ? finance.oldestRefundAgeDays : null,
+      codDeliveredUncollected: finance ? finance.codDeliveredUncollected : null },
+    thresholds: T, alerts,
+    integrations: { ownerNotification: ownerNotificationStatus(env),
+      apiErrorTracking: "not_connected", paymentGateway: "not_connected",
+      turnstile: turnstileStatus(env) },
+  };
+}
+async function notifyOwnerAlerts(db, env, activeAlerts) {
+  const url = alertWebhookUrl(env);
+  if (!url) return { status: ownerNotificationStatus(env), sent: false };
+  const active = (activeAlerts || []).filter(a => a.severity === "warn" || a.severity === "critical");
+  if (!active.length) return { status: "connected", sent: false };
+  const signature = active.map(a => a.code + ":" + a.severity).sort().join(",");
+  try {
+    const prev = JSON.parse((await metaGet(db, "lastAlertNotify")) || "null");
+    if (prev && prev.signature === signature && Date.now() - prev.at < 3600 * 1000)
+      return { status: "connected", sent: false, throttled: true };
+  } catch { /* throttle record unreadable: still notify */ }
+  try {
+    const res = await fetch(url, { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ service: "vaanijyam-api", generatedAt: nowIso(),
+        alerts: active.map(a => ({ code: a.code, severity: a.severity,
+          value: a.value, threshold: a.threshold })) }) });
+    if (!res.ok) throw new Error("webhook non-2xx");
+    await metaSet(db, "lastAlertNotify", JSON.stringify({ signature, at: Date.now() }));
+    return { status: "connected", sent: true };
+  } catch {
+    logEvent("error", "alert_notify_failed", { code: "webhook_failed" });
+    return { status: "connected", sent: false, failed: true };
+  }
+}
+
+/* ---- idempotency claim reconciliation (P0-1) ----
+   A claim is released only when no write was attempted (validation /
+   rate-limit failures). Once a save was attempted, failure marks the
+   claim unknown — never deleted — so a retry cannot duplicate the
+   order. Retry reconciles: if the record landed, its original response
+   is rebuilt and returned; if the save definitively rolled back
+   (CAS/lock guard) or the pending lease (2 min) expired with no record,
+   the claim is taken over atomically and the request proceeds once. */
+const IDEMPOTENCY_LEASE_MS = 120 * 1000;
+async function reconcileClaim(db, key, rawResponse, stored, table, rebuild) {
+  if (stored.__orderId) {
+    const row = await db.prepare(`SELECT data FROM ${table} WHERE id=?`).bind(stored.__orderId).first();
+    if (row) {
+      const response = rebuild(JSON.parse(row.data));
+      await db.prepare("UPDATE idempotency_keys SET order_id=?,response=? WHERE key=?")
+        .bind(stored.__orderId, JSON.stringify({ __hash: stored.__hash, response }), key).run();
+      return { response };
+    }
+  }
+  const age = Date.now() - (stored.__unknownAt || stored.__claimedAt || 0);
+  if (stored.__saveFailedDefinitive || age > IDEMPOTENCY_LEASE_MS) {
+    const pending = JSON.stringify({ __hash: stored.__hash, __pending: true, __claimedAt: Date.now() });
+    const upd = await db.prepare("UPDATE idempotency_keys SET order_id='',response=? WHERE key=? AND response=?")
+      .bind(pending, key, rawResponse).run();
+    if (upd.meta && upd.meta.changes === 1) return { takeover: true };
+  }
+  return { busy: true };
+}
+async function markClaimUnknown(db, key, bodyHash, recordId, definitive) {
+  await db.prepare("UPDATE idempotency_keys SET response=? WHERE key=?")
+    .bind(JSON.stringify({ __hash: bodyHash, __pending: true, __unknown: true,
+      __unknownAt: Date.now(), __orderId: recordId || null,
+      __saveFailedDefinitive: !!definitive }), key).run();
 }
 
 /* ---------------- auth ---------------- */
@@ -320,7 +800,10 @@ async function handleAuth(db, req, path) {
     const failSince = Math.max(since, (lastSuccess && lastSuccess.at) || 0);
     const attempts = await db.prepare("SELECT COUNT(*) AS n FROM login_attempts WHERE at>? AND success=0 AND (ip=? OR email=?)")
       .bind(failSince, ip, email).first();
-    if (attempts.n >= 10) return fail(req, 429, "Too many sign-in attempts. Please wait 15 minutes and try again.");
+    if (attempts.n >= 10) {
+      logEvent("warn", "suspicious_login", { method: req.method, path, status: 429, code: "login_throttled" });
+      return fail(req, 429, "Too many sign-in attempts. Please wait 15 minutes and try again.");
+    }
     const user = await db.prepare("SELECT * FROM users WHERE email=?").bind(email).first();
     let ok = false;
     if (user) {
@@ -421,25 +904,39 @@ async function handleAuth(db, req, path) {
 
 /* ---------------- public storefront ---------------- */
 function phoneDigits(p) { return String(p || "").replace(/\D/g, "").slice(-10); }
-async function handleOrder(db, req) {
+async function handleOrder(db, req, env) {
   const idemKey = cap(req.headers.get("Idempotency-Key"), 100);
   if (!idemKey) return fail(req, 422, "Missing Idempotency-Key.");
   const b = await readBody(req, 100000);
-  const bodyHash = await sha256Hex(JSON.stringify(b));
+  const ts = await verifyTurnstile(env, req, b);
+  if (!ts.ok) return fail(req, 422, "Verification failed. Please complete the verification and try again.");
+  const bodyHash = await bodyHashOf(b);
   // Claim the idempotency key atomically BEFORE creating anything.
   const claim = await db.prepare(
     "INSERT INTO idempotency_keys(key,order_id,response,created_at) VALUES(?,?,?,?) ON CONFLICT(key) DO NOTHING"
-  ).bind(idemKey, "", JSON.stringify({ __hash: bodyHash, __pending: true }), nowIso()).run();
+  ).bind(idemKey, "", JSON.stringify({ __hash: bodyHash, __pending: true, __claimedAt: Date.now() }), nowIso()).run();
   if (!claim.meta || claim.meta.changes !== 1) {
     const prior = await db.prepare("SELECT response FROM idempotency_keys WHERE key=?").bind(idemKey).first();
     const stored = prior ? JSON.parse(prior.response) : null;
     if (stored && stored.__hash && stored.__hash !== bodyHash)
       return fail(req, 409, "This order request was already used with different details. Please refresh and try again.");
     if (stored && stored.response) return json(req, 200, stored.response);
-    return fail(req, 409, "This order is already being processed. Please wait a moment and check before retrying.");
+    if (stored) {
+      const rec = await reconcileClaim(db, idemKey, prior.response, stored, "orders",
+        o => ({ ok: true, order: { id: o.id, total: o.total, status: o.status, paymentMethod: "COD", items: o.items } }));
+      if (rec.response) return json(req, 200, rec.response);
+      if (!rec.takeover)
+        return fail(req, 409, "This order is already being processed. Please wait a moment and check before retrying.");
+      // takeover: claim is ours again, proceed below
+    } else {
+      return fail(req, 409, "This order is already being processed. Please wait a moment and check before retrying.");
+    }
   }
+  let saveAttempted = false, attemptedOrderId = null;
   async function releaseClaim() {
-    await db.prepare("DELETE FROM idempotency_keys WHERE key=? AND order_id=''").bind(idemKey).run();
+    // Only ever called before a save was attempted (no write can have landed).
+    if (!saveAttempted)
+      await db.prepare("DELETE FROM idempotency_keys WHERE key=? AND order_id=''").bind(idemKey).run();
   }
   try {
     if (!(await rateLimit(db, req, "order", 30, 3600 * 1000))) { await releaseClaim(); return fail(req, 429, "Too many order attempts. Please wait or message us on WhatsApp."); }
@@ -449,12 +946,29 @@ async function handleOrder(db, req) {
           address = cap(c.address, 300), pin = cap(c.pin, 6), email = cap(c.email, 120);
     if (!name || phone.length !== 10 || !city || !address || !/^\d{6}$/.test(pin)) { await releaseClaim(); return fail(req, 422, "Please complete your name, 10-digit mobile number, address, city and 6-digit PIN code."); }
     if (!Array.isArray(b.items) || !b.items.length || b.items.length > 50) { await releaseClaim(); return fail(req, 422, "Your bag is empty."); }
+    // Per-phone velocity (P0-3), keyed by a phone hash so the rate-limit
+    // table does not store raw phone numbers.
+    const phoneKey = "ph:" + (await sha256Hex("phone:" + phone)).slice(0, 32);
+    if (!(await rateLimit(db, req, "order_phone", COD_ORDERS_PER_PHONE_PER_HOUR, 3600 * 1000, phoneKey))) {
+      await releaseClaim();
+      return fail(req, 429, "Too many orders from this mobile number. Please wait or message us on WhatsApp.");
+    }
     const items = b.items.map(it => ({ productId: cap(it && it.productId, 60), size: cap(it && it.size, 30), qty: it && it.qty }));
     await ensureSeed(db);
-    return await withWriteLock(db, async () => {
+    return await withWriteLock(db, async (lockToken) => {
+      await sweepExpiredCodLocked(db, lockToken);
       const { state, version } = await loadState(db, ["products", "ledger", "customers", "orders", "audit"]);
+      const current = clone(state);
       state.today = istToday();
       state.currentActor = "Website";
+      // Cap active unverified COD reservations per phone so one number
+      // cannot lock catalogue stock (P0-3).
+      const activeUnverified = state.orders.filter(o => !o.demo && o.paymentMethod === "COD" &&
+        o.status === "new" && !o.codVerified && phoneDigits(o.customerPhone) === phone).length;
+      if (activeUnverified >= COD_MAX_ACTIVE_UNVERIFIED_PER_PHONE) {
+        await releaseClaim();
+        return fail(req, 422, "You already have " + activeUnverified + " COD orders awaiting confirmation. Please message us on WhatsApp at +91-7426877067 and we will confirm them first.");
+      }
       let customer = state.customers.find(x => !x.demo && phoneDigits(x.phone) === phone);
       if (!customer) {
         customer = {
@@ -487,44 +1001,84 @@ async function handleOrder(db, req) {
       const order = result.order;
       order.customerName = name; order.customerPhone = "+91-" + phone;
       order.deliveryAddress = address; order.deliveryCity = city; order.deliveryPin = pin;
+      order.createdAtIso = nowIso();
+      order.reservationExpiresAt = new Date(Date.now() + COD_RESERVATION_TTL_MS).toISOString();
+      order.codVerification = "unverified";
       if (b.note) order.note = cap(b.note, 300);
-      if (!(await casVersion(db, version))) { await releaseClaim(); return fail(req, 409, "Workspace changed while placing the order. Please retry."); }
-      await saveState(db, state, ["customers", "orders", "audit", "ledger"]);
       const response = { ok: true, order: { id: order.id, total: order.total, status: order.status, paymentMethod: "COD", items: order.items } };
+      // Record the intended order id on the claim BEFORE the save, then
+      // finalize the claim inside the same atomic batch as the order:
+      // either order + reservation + claim-response all commit, or none.
+      attemptedOrderId = order.id;
+      saveAttempted = true;
       await db.prepare("UPDATE idempotency_keys SET order_id=?,response=? WHERE key=?")
-        .bind(order.id, JSON.stringify({ __hash: bodyHash, response }), idemKey).run();
+        .bind(order.id, JSON.stringify({ __hash: bodyHash, __pending: true, __claimedAt: Date.now(), __orderId: order.id }), idemKey).run();
+      await saveStateAtomic(db, state, {
+        only: ["customers", "orders", "audit", "ledger"], current,
+        expectedVersion: version, lockToken,
+        extraStmts: [db.prepare("UPDATE idempotency_keys SET order_id=?,response=? WHERE key=?")
+          .bind(order.id, JSON.stringify({ __hash: bodyHash, response }), idemKey)],
+      });
       return json(req, 201, response);
     });
-  } catch (e) { await releaseClaim().catch(() => {}); throw e; }
+  } catch (e) {
+    if (saveAttempted) {
+      // Never release a claim once a write may have landed (duplicate
+      // order risk). Mark unknown; retry reconciles by order id.
+      await markClaimUnknown(db, idemKey, bodyHash, attemptedOrderId, e.definitiveRollback).catch(() => {});
+      if (e.code === "state_conflict")
+        return fail(req, 409, "Workspace changed while placing the order. Please retry.");
+    } else {
+      await releaseClaim().catch(() => {});
+    }
+    throw e;
+  }
 }
 
-async function handleLead(db, req) {
+async function handleLead(db, req, env) {
   const b = await readBody(req, 50000);
+  const ts = await verifyTurnstile(env, req, b);
+  if (!ts.ok) return fail(req, 422, "Verification failed. Please complete the verification and try again.");
   const idemKey = cap(req.headers.get("Idempotency-Key"), 100);
-  const bodyHash = await sha256Hex(JSON.stringify(b));
+  const bodyHash = await bodyHashOf(b);
+  const claimKey = idemKey ? "lead:" + idemKey : null;
   if (idemKey) {
     const claim = await db.prepare(
       "INSERT INTO idempotency_keys(key,order_id,response,created_at) VALUES(?,?,?,?) ON CONFLICT(key) DO NOTHING"
-    ).bind("lead:" + idemKey, "", JSON.stringify({ __hash: bodyHash, __pending: true }), nowIso()).run();
+    ).bind(claimKey, "", JSON.stringify({ __hash: bodyHash, __pending: true, __claimedAt: Date.now() }), nowIso()).run();
     if (!claim.meta || claim.meta.changes !== 1) {
-      const prior = await db.prepare("SELECT response FROM idempotency_keys WHERE key=?").bind("lead:" + idemKey).first();
+      const prior = await db.prepare("SELECT response FROM idempotency_keys WHERE key=?").bind(claimKey).first();
       const stored = prior ? JSON.parse(prior.response) : null;
       if (stored && stored.__hash && stored.__hash !== bodyHash) return fail(req, 409, "This enquiry was already used with different details.");
       if (stored && stored.response) return json(req, 200, stored.response);
-      return fail(req, 409, "This enquiry is already being processed.");
+      if (stored) {
+        const rec = await reconcileClaim(db, claimKey, prior.response, stored, "leads",
+          l => ({ ok: true, lead: { id: l.id } }));
+        if (rec.response) return json(req, 200, rec.response);
+        if (!rec.takeover) return fail(req, 409, "This enquiry is already being processed.");
+      } else return fail(req, 409, "This enquiry is already being processed.");
     }
   }
+  let saveAttempted = false, attemptedLeadId = null;
   async function releaseLeadClaim() {
-    if (idemKey) await db.prepare("DELETE FROM idempotency_keys WHERE key=? AND order_id=''").bind("lead:" + idemKey).run();
+    if (idemKey && !saveAttempted) await db.prepare("DELETE FROM idempotency_keys WHERE key=? AND order_id=''").bind(claimKey).run();
   }
   try {
     if (!(await rateLimit(db, req, "lead", 30, 3600 * 1000))) { await releaseLeadClaim(); return fail(req, 429, "Too many enquiries. Please wait or message us on WhatsApp."); }
     const phone = cap(b.phone, 24);
     if (phone && phoneDigits(phone).length !== 10) { await releaseLeadClaim(); return fail(req, 422, "Please enter a valid 10-digit mobile number."); }
+    if (phone) {
+      const phoneKey = "ph:" + (await sha256Hex("phone:" + phoneDigits(phone))).slice(0, 32);
+      if (!(await rateLimit(db, req, "lead_phone", 10, 3600 * 1000, phoneKey))) {
+        await releaseLeadClaim();
+        return fail(req, 429, "Too many enquiries from this mobile number. Please wait or message us on WhatsApp.");
+      }
+    }
     const source = ["website", "whatsapp", "instagram", "google", "referral"].includes(b.source) ? b.source : "website";
     await ensureSeed(db);
-    return await withWriteLock(db, async () => {
+    return await withWriteLock(db, async (lockToken) => {
       const { state, version } = await loadState(db, ["products", "leads", "tasks", "audit"]);
+      const current = clone(state);
       state.today = istToday();
       state.currentActor = "Website";
       const result = Core.addLead(state, {
@@ -533,14 +1087,31 @@ async function handleLead(db, req) {
       });
       if (!result.ok) { await releaseLeadClaim(); return fail(req, 422, result.error); }
       if (b.email) result.lead.email = cap(b.email, 120);
-      if (!(await casVersion(db, version))) { await releaseLeadClaim(); return fail(req, 409, "Workspace changed. Please retry."); }
-      await saveState(db, state, ["leads", "tasks", "audit"]);
       const response = { ok: true, lead: { id: result.lead.id } };
-      if (idemKey) await db.prepare("UPDATE idempotency_keys SET order_id=?,response=? WHERE key=?")
-        .bind(result.lead.id, JSON.stringify({ __hash: bodyHash, response }), "lead:" + idemKey).run();
+      const extraStmts = [];
+      if (idemKey) {
+        attemptedLeadId = result.lead.id;
+        saveAttempted = true;
+        await db.prepare("UPDATE idempotency_keys SET order_id=?,response=? WHERE key=?")
+          .bind(result.lead.id, JSON.stringify({ __hash: bodyHash, __pending: true, __claimedAt: Date.now(), __orderId: result.lead.id }), claimKey).run();
+        extraStmts.push(db.prepare("UPDATE idempotency_keys SET order_id=?,response=? WHERE key=?")
+          .bind(result.lead.id, JSON.stringify({ __hash: bodyHash, response }), claimKey));
+      }
+      await saveStateAtomic(db, state, {
+        only: ["leads", "tasks", "audit"], current,
+        expectedVersion: version, lockToken, extraStmts,
+      });
       return json(req, 201, response);
     });
-  } catch (e) { await releaseLeadClaim().catch(() => {}); throw e; }
+  } catch (e) {
+    if (saveAttempted && idemKey) {
+      await markClaimUnknown(db, claimKey, bodyHash, attemptedLeadId, e.definitiveRollback).catch(() => {});
+      if (e.code === "state_conflict") return fail(req, 409, "Workspace changed. Please retry.");
+    } else {
+      await releaseLeadClaim().catch(() => {});
+    }
+    throw e;
+  }
 }
 
 const EVENT_TYPE_MAP = {
@@ -557,7 +1128,7 @@ async function handleEvents(db, req) {
   if (!(await rateLimit(db, req, "events", 600, 3600 * 1000)))
     return json(req, 200, { ok: true, accepted: 0 });
   await ensureSeed(db);
-  return await withWriteLock(db, async () => {
+  return await withWriteLock(db, async (lockToken) => {
   const productIds = new Set((await db.prepare("SELECT id FROM products").all()).results.map(r => r.id));
   const websiteOrders = new Set((await db.prepare("SELECT id FROM orders WHERE channel='Website'").all()).results.map(r => r.id));
   const purchaseSeen = new Set((await db.prepare("SELECT data FROM analytics_events WHERE type='purchase'").all()).results.map(r => { try { return JSON.parse(r.data).orderId; } catch { return null; } }));
@@ -592,32 +1163,102 @@ async function handleEvents(db, req) {
     accepted++;
   }
   if (accepted) {
-    await db.batch(stmts);
-    const cutoff = Date.now() - 30 * 24 * 3600 * 1000;
-    await db.prepare("DELETE FROM rate_limits WHERE at<?").bind(cutoff).run().catch(() => {});
-    await db.prepare("DELETE FROM login_attempts WHERE at<?").bind(cutoff).run().catch(() => {});
-    await db.prepare("DELETE FROM sessions WHERE expires_at<?").bind(Date.now()).run().catch(() => {});
-    await metaSet(db, "seq", JSON.stringify(seq));
-    // Events deliberately do NOT bump the admin state version: storefront
-    // traffic must not conflict with admin saves.
+    /* Atomic + fenced (Lane E): event rows and the seq upsert commit in
+       ONE batch, behind the same cas_guard lock check as saveStateAtomic
+       (our token, unexpired). Previously seq was written by a separate
+       post-batch metaSet: a holder whose lease expired mid-batch could
+       clobber a successor's seq (reused EVT ids / lost counters), and a
+       crash between batch and metaSet left rows without their seq. Now
+       either rows+seq land together under a live lease, or nothing
+       lands and the caller gets an honest 409 to retry.
+       Events deliberately do NOT bump the admin state version:
+       storefront traffic must not conflict with admin saves. */
+    await ensureBackendSchema(db);
+    const guard = db.prepare(
+      "INSERT INTO cas_guard(x) SELECT CASE WHEN EXISTS(SELECT 1 FROM meta WHERE key='writeLock' AND substr(value,1,?)=? AND CAST(substr(value,?) AS INTEGER)>?) THEN 1 ELSE 0 END")
+      .bind(lockToken.length, lockToken, lockToken.length + 2, Date.now());
+    const seqUpsert = db.prepare(
+      "INSERT INTO meta(key,value) VALUES('seq',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+      .bind(JSON.stringify(seq));
+    try {
+      await db.batch([guard, ...stmts, seqUpsert, db.prepare("DELETE FROM cas_guard")]);
+    } catch (e) {
+      const lock = await metaGet(db, "writeLock").catch(() => null);
+      const lockExpiry = lock && lock.includes("|") ? parseInt(lock.split("|")[1], 10) : 0;
+      if (!lock || !lock.startsWith(lockToken) || lockExpiry <= Date.now())
+        throw conflictError("Workspace lock was lost. Please retry.");
+      throw e;
+    }
+    await cleanupRetention(db).catch(() => {}); // opportunistic; cron is primary
   }
   return json(req, 200, { ok: true, accepted });
   });
 }
 
+/* ---- provider webhooks: contract defined, NOT connected ----
+   Payment / WhatsApp / courier accounts are connected by the founder
+   later through a separate approved change. Until then every webhook
+   delivery is refused honestly with 503 integration_not_connected and
+   NO state is read or written: a simulated, replayed or out-of-order
+   payload can never move money or stock. The signature / idempotency /
+   ordering / retry logic a future handler must use lives in core
+   (verifyWebhookSignature, normalizeIntegrationEvent,
+   decideIntegrationEvent, integrationRetryDelayMs) and is unit-tested
+   with simulated payloads. Connecting a provider means wiring that
+   decision to core transitions behind a verified signature — it is
+   deliberately not a config-only switch. */
+const WEBHOOK_PROVIDERS = ["payment", "whatsapp", "courier"];
+async function handleWebhook(db, req, path) {
+  const provider = cap(path.slice("/api/webhooks/".length), 30).toLowerCase();
+  if (!WEBHOOK_PROVIDERS.includes(provider)) return fail(req, 404, "Not found.");
+  if (req.method !== "POST") return fail(req, 405, "Method not allowed.");
+  // Drain a bounded body so the connection completes cleanly; the
+  // payload is never parsed, trusted or stored while not connected.
+  await readBody(req, 100000).catch(() => ({}));
+  return json(req, 503, { ok: false, code: "integration_not_connected",
+    provider, status: "not_connected",
+    error: "The " + provider + " integration is not connected yet. No action was taken." });
+}
+
 /* ---------------- admin ---------------- */
-const FINANCE_PROTECTED = ["expenses", "payments", "credits"];
+/* Server-side permission matrix — the authority for role access.
+   Admin UI role definitions (core.js) only control what is shown; this
+   matrix controls what data leaves the server. SAFE DEFAULT for
+   manager (Lane B, 2026-12-10): finance + customer PII are restricted
+   server-side and bulk export/snapshots are owner-only, until the
+   founder explicitly decides manager should see finance/PII. Relaxing
+   manager is a founder policy decision: flip finance/pii here AND in
+   API_CONTRACT.md together, never in the UI alone.
+   finance = payments/expenses/credits/dayCloses + revenue figures;
+   pii = unmasked customer/lead contact details in state payloads;
+   historyPii = unmasked PII inside audit/ledger/event history. */
+const ROLE_PERMISSIONS = {
+  owner:     { finance: true,  pii: true,  historyPii: true,  export: true,  snapshot: true,  monitoring: true,  history: true,  codExpiry: true,  userAdmin: true,  resetDemo: true },
+  manager:   { finance: false, pii: false, historyPii: false, export: false, snapshot: false, monitoring: true,  history: true,  codExpiry: true,  userAdmin: false, resetDemo: false },
+  staff:     { finance: false, pii: true,  historyPii: false, export: false, snapshot: false, monitoring: false, history: true,  codExpiry: false, userAdmin: false, resetDemo: false },
+  sales:     { finance: false, pii: true,  historyPii: false, export: false, snapshot: false, monitoring: false, history: true,  codExpiry: false, userAdmin: false, resetDemo: false },
+  support:   { finance: false, pii: true,  historyPii: false, export: false, snapshot: false, monitoring: false, history: true,  codExpiry: false, userAdmin: false, resetDemo: false },
+  warehouse: { finance: false, pii: false, historyPii: false, export: false, snapshot: false, monitoring: false, history: false, codExpiry: false, userAdmin: false, resetDemo: false },
+  marketer:  { finance: false, pii: false, historyPii: false, export: false, snapshot: false, monitoring: false, history: false, codExpiry: false, userAdmin: false, resetDemo: false },
+  viewer:    { finance: false, pii: false, historyPii: false, export: false, snapshot: false, monitoring: false, history: false, codExpiry: false, userAdmin: false, resetDemo: false },
+};
+function roleCan(role, permission) {
+  const row = ROLE_PERMISSIONS[role];
+  return !!(row && row[permission]);
+}
+const FINANCE_PROTECTED = ["expenses", "payments", "credits", "dayCloses"];
 const PROTECTED = {
   owner: [],
-  manager: ["staff"],
+  manager: [...FINANCE_PROTECTED, "staff"],
   staff: [...FINANCE_PROTECTED, "settings", "staff", "products", "automations", "messageTemplates", "flows", "sitePages", "siteBanners", "vendors", "purchaseOrders", "backupLog", "campaigns", "contentPosts"],
   sales: [...FINANCE_PROTECTED, "settings", "staff", "products", "automations", "messageTemplates", "flows", "sitePages", "siteBanners", "vendors", "purchaseOrders", "backupLog", "campaigns", "contentPosts"],
   support: [...FINANCE_PROTECTED, "settings", "staff", "products", "automations", "messageTemplates", "flows", "sitePages", "siteBanners", "vendors", "purchaseOrders", "backupLog", "campaigns", "contentPosts", "orders", "shipments", "returns", "ledger"],
   warehouse: [...FINANCE_PROTECTED, "settings", "staff", "products", "automations", "messageTemplates", "flows", "sitePages", "siteBanners", "vendors", "backupLog", "campaigns", "contentPosts", "customers", "leads", "chats", "reviews", "issues"],
-  marketer: [...FINANCE_PROTECTED, "settings", "staff", "products", "backupLog", "orders", "shipments", "returns", "ledger", "vendors", "purchaseOrders"],
+  marketer: [...FINANCE_PROTECTED, "settings", "staff", "products", "backupLog", "orders", "shipments", "returns", "ledger", "vendors", "purchaseOrders", "customers", "leads", "chats", "customerNotes", "reviews", "issues", "feedback", "waitlist"],
   viewer: [],
 };
 const STRIPPED = {
+  manager: FINANCE_PROTECTED,
   warehouse: FINANCE_PROTECTED, viewer: FINANCE_PROTECTED, staff: FINANCE_PROTECTED,
   sales: FINANCE_PROTECTED, support: FINANCE_PROTECTED, marketer: FINANCE_PROTECTED,
 };
@@ -648,7 +1289,7 @@ function maskText(v) {
 }
 function collectPiiStrings(state) {
   // Known customer/lead PII that must not survive anywhere in a
-  // warehouse/viewer payload, including inside free text written by
+  // manager/warehouse/viewer/marketer payload, including inside free text written by
   // someone else (task titles, issue titles, review text, ...).
   const vals = new Set();
   const add = (v) => { if (v && String(v).trim().length >= 3) vals.add(String(v).trim()); };
@@ -740,11 +1381,31 @@ function scrubPii(value, pii) {
   }
   return value;
 }
+function restoreMaskedStrings(current, incoming) {
+  // PUT save-back guard for masked payloads: any string the server
+  // masked ("[masked]") is restored from current state, so a manager/
+  // warehouse/marketer save can neither wipe PII nor smuggle a change
+  // into a masked field. Appended array items (no current counterpart)
+  // pass through untouched.
+  if (typeof incoming === "string" && typeof current === "string" &&
+      incoming.includes("[masked]")) return current;
+  if (Array.isArray(incoming) && Array.isArray(current))
+    return incoming.map((v, i) => i < current.length ? restoreMaskedStrings(current[i], v) : v);
+  if (incoming && current && typeof incoming === "object" && typeof current === "object") {
+    const out = { ...incoming };
+    for (const k of Object.keys(out)) if (k in current) out[k] = restoreMaskedStrings(current[k], out[k]);
+    return out;
+  }
+  return incoming;
+}
 function filterStateForRole(state, role) {
-  if (role === "owner" || role === "manager") return state;
+  // Only the owner receives the full unmasked workspace. Manager is
+  // finance/PII-restricted by safe default (ROLE_PERMISSIONS above);
+  // founder policy decision to relax it is still pending.
+  if (roleCan(role, "finance") && roleCan(role, "pii")) return state;
   const out = { ...state };
   for (const k of STRIPPED[role] || []) out[k] = [];
-  if (role === "warehouse" || role === "viewer") {
+  if (!roleCan(role, "pii")) { // manager/warehouse/viewer/marketer
     // Structured PII fields are blanked; free-text bodies these roles do
     // not need (lead message, chat text, notes, issue text, order/return
     // notes) are redacted outright, so an address or name typed only
@@ -761,11 +1422,31 @@ function filterStateForRole(state, role) {
     out.returns = (state.returns || []).map(r => ({ ...r, note: r.note ? "[masked]" : r.note }));
     out.reviews = (state.reviews || []).map(r => ({ ...r, text: r.text ? "[masked]" : r.text, photoNote: r.photoNote ? "[masked]" : r.photoNote, responseText: r.responseText ? maskText(r.responseText) : r.responseText }));
     out.feedback = (state.feedback || []).map(f => ({ ...f, comment: f.comment ? "[masked]" : f.comment }));
+    if (role === "viewer" || role === "marketer" || role === "manager") {
+      // Revenue masking: finance collections are already stripped, but
+      // order totals / credit applied / COD amounts / item prices would
+      // still read out revenue. Zero them (warehouse keeps COD totals —
+      // it collects the cash). Viewer is read-only and marketer orders/
+      // shipments/returns are protected+restored on save, so the zeros
+      // can never be written back over real money. Manager is included
+      // under the safe-default finance restriction; its save-back
+      // restores totals/amounts server-side (PUT handler).
+      out.orders = out.orders.map(o => ({ ...o, total: 0, creditApplied: 0,
+        items: (o.items || []).map(it => ({ ...it, unitPrice: 0 })) }));
+      out.shipments = (state.shipments || []).map(sh => ({ ...sh, codAmount: 0 }));
+      out.returns = out.returns.map(r => ({ ...r, creditAmount: 0, creditRestoreAmount: 0 }));
+      out.purchaseOrders = (state.purchaseOrders || []).map(po => ({ ...po, amountPaid: 0 }));
+    }
     out.staff = (state.staff || []).map(m => ({ ...m, email: null, phone: null }));
     out.vendors = (state.vendors || []).map(v => ({ ...v, phone: null }));
     const pii = collectPiiStrings(state);
     for (const k of Object.keys(out)) {
-      if (["products", "settings", "seq", "today", "currentActor", "messagingPaused", "version"].includes(k)) continue;
+      // Products are store-public. Settings stay intact for warehouse/
+      // viewer/marketer (store details), but manager settings are
+      // scrubbed too: Copilot drafts/saved views inside settings can
+      // carry customer PII. Manager save-back restores masked strings.
+      if (["products", "seq", "today", "currentActor", "messagingPaused", "version"].includes(k)) continue;
+      if (k === "settings" && role !== "manager") continue;
       out[k] = scrubPii(out[k], pii);
     }
     // Free-text fields where a typed PIN has no legitimate use for
@@ -795,17 +1476,21 @@ function filterStateForRole(state, role) {
 const LOW_ROLES = ["staff", "sales", "support", "warehouse", "marketer"];
 const FIELD_ALLOW = {
   orders: ["status", "paymentStatus", "deliveredAt", "timeline", "codVerified",
-    "codCollectedAmount", "codShortfall", "codShortfallReason", "stockReserved", "creditRestored"],
+    "codCollectedAmount", "codShortfall", "codShortfallReason", "stockReserved", "creditRestored",
+    "confirmation", "deliveryAddress", "deliveryCity", "deliveryPin", "assignedTo", "assignee", "assignedToId", "assignedAt", "assignedAtIso", "statusChangedAt", "statusChangedAtIso", "timestampPrecision"],
   customers: ["consent", "consentDetail"],
-  leads: ["status", "lostReason", "nextFollowUpDate", "firstResponseDate", "owner", "customerId", "orderId", "consent"],
+  leads: ["status", "lostReason", "nextFollowUpDate", "firstResponseDate", "owner", "customerId", "orderId", "consent", "assignedTo", "assignee", "assignedToId", "assignedAt", "assignedAtIso", "statusChangedAt", "statusChangedAtIso", "timestampPrecision"],
   shipments: ["status", "packedDate", "dispatchedDate", "deliveredDate", "awb",
-    "ndrReason", "ndrAttempts", "codRemittedDate"],
-  returns: ["status", "disposition", "creditAmount"],
-  tasks: ["title", "due", "done", "status"],
-  chats: ["messages", "unread", "takeover", "linkedOrderId"],
+    "ndrReason", "ndrAttempts", "codRemittedDate", "ndrLog", "ndrAt", "ndrAtIso",
+    "ndrReattemptAt", "alternatePhone", "redeliveryDate", "assignedTo", "assignee", "assignedToId", "assignedAt", "assignedAtIso", "statusChangedAt", "statusChangedAtIso", "timestampPrecision"],
+  returns: ["status", "disposition", "creditAmount", "creditRestoreAmount",
+    "creditRestored", "reasonCode", "qc", "exchangeHold", "assignedTo", "assignee", "assignedToId", "assignedAt", "assignedAtIso", "statusChangedAt", "statusChangedAtIso", "timestampPrecision"],
+  tasks: ["title", "due", "done", "status", "assignedTo", "assignee", "assignedToId", "assignedAt", "assignedAtIso", "statusChangedAt", "statusChangedAtIso", "timestampPrecision"],
+  chats: ["messages", "unread", "takeover", "linkedOrderId", "assignedTo", "assignee", "assignedToId", "assignedAt", "assignedAtIso", "statusChangedAt", "statusChangedAtIso", "timestampPrecision"],
+  dayCloses: [],
   customerNotes: [],
   waitlist: ["status"],
-  issues: ["status", "resolutionNote", "resolvedDate", "reopenCount", "owner", "priority", "linkedTaskId"],
+  issues: ["status", "resolutionNote", "resolvedDate", "reopenCount", "owner", "priority", "linkedTaskId", "assignedTo", "assignee", "assignedToId", "assignedAt", "assignedAtIso", "statusChangedAt", "statusChangedAtIso", "timestampPrecision"],
   reviews: ["status", "responseText", "publishedDate"],
   feedback: [],
   campaigns: ["status", "approvedBy", "scheduledDate", "audienceIds", "audienceSnapshot", "results"],
@@ -822,7 +1507,7 @@ const ALL_COLLECTIONS = ["products", "ledger", "orders", "customers", "chats", "
   "returns", "credits", "expenses", "tasks", "audit", "events", "leads", "contentPosts",
   "customerNotes", "automations", "automationRuns", "reviews", "feedback", "campaigns",
   "issues", "messageTemplates", "flows", "waitlist", "staff", "shipments", "sitePages",
-  "siteBanners", "vendors", "purchaseOrders", "backupLog"];
+  "siteBanners", "vendors", "purchaseOrders", "backupLog", "dayCloses"];
 function authorizeLowRolePut(current, incoming, role) {
   const deny = (msg) => msg;
   if (!!incoming.messagingPaused !== !!current.messagingPaused && role !== "marketer") {
@@ -860,7 +1545,7 @@ function authorizeLowRolePut(current, incoming, role) {
     sales: ["reviews", "feedback", "vendors", "purchaseOrders", "campaigns", "contentPosts", "sitePages", "siteBanners", "staff", "products", "automationRuns"],
     support: ["orders", "shipments", "returns", "ledger", "reviews", "vendors", "purchaseOrders", "campaigns", "contentPosts", "sitePages", "siteBanners", "staff", "products", "automationRuns"],
     warehouse: ["customers", "leads", "chats", "reviews", "feedback", "campaigns", "contentPosts", "sitePages", "siteBanners", "staff", "products", "vendors", "automationRuns", "waitlist"],
-    marketer: ["orders", "shipments", "returns", "ledger", "vendors", "purchaseOrders", "staff", "products", "customers", "chats", "issues"],
+    marketer: ["orders", "shipments", "returns", "ledger", "vendors", "purchaseOrders", "staff", "products", "customers", "chats", "issues", "leads", "customerNotes", "reviews", "feedback", "waitlist"],
   };
   const newRecs = {};
   for (const k of ALL_COLLECTIONS) {
@@ -899,6 +1584,45 @@ function authorizeLowRolePut(current, incoming, role) {
     const bt = before.timeline || [], at = after.timeline || [];
     if (at.length < bt.length || bt.some((t, i) => JSON.stringify(t) !== JSON.stringify(at[i]))) {
       return deny("Order timeline history cannot be rewritten.");
+    }
+    // COD Confirmation Desk: attempt history is append-only, and a low
+    // role may only flip codVerified with a confirmed attempt logged in
+    // this save (no verify-without-calling). Risk >= 3 is manager-only.
+    const bAtt = (before.confirmation && before.confirmation.attempts) || [];
+    const aAtt = (after.confirmation && after.confirmation.attempts) || [];
+    if (aAtt.length < bAtt.length || bAtt.some((t, i) => JSON.stringify(t) !== JSON.stringify(aAtt[i]))) {
+      return deny("COD confirmation attempt history cannot be rewritten.");
+    }
+    if (after.codVerified && !before.codVerified) {
+      const appended = aAtt.slice(bAtt.length);
+      if (!appended.some(a => a && a.outcome === "confirmed")) {
+        return deny("COD can only be confirmed by logging a confirmed customer attempt in the COD desk.");
+      }
+      if (Core.codRisk) {
+        const risk = Core.codRisk(incoming, after);
+        if (risk && risk.managerConfirmRequired) {
+          return deny("COD risk score " + risk.score + " for " + id +
+            " — an owner/manager must confirm this order.");
+        }
+      }
+    }
+    if (before.codVerified && !after.codVerified) {
+      return deny("COD verification cannot be undone.");
+    }
+    // Delivery address may only change with an address-fix evidence
+    // record in this save (COD desk attempt or NDR contact log).
+    if (before.deliveryAddress !== after.deliveryAddress ||
+        before.deliveryCity !== after.deliveryCity ||
+        before.deliveryPin !== after.deliveryPin) {
+      const appendedAtt = aAtt.slice(bAtt.length);
+      const shipBefore = [...cur.shipments.values()].find(sh => sh.orderId === id);
+      const shipAfter = shipBefore ? inc.shipments.get(shipBefore.id) : null;
+      const ndrAppended = shipAfter
+        ? (shipAfter.ndrLog || []).slice((shipBefore.ndrLog || []).length) : [];
+      if (!appendedAtt.some(a => a && a.outcome === "address-fixed") &&
+          !ndrAppended.some(a => a && a.outcome === "address-corrected")) {
+        return deny("Delivery address can only change through a logged address fix.");
+      }
     }
   }
   // New orders must look core-created: new status, catalogue prices,
@@ -942,6 +1666,14 @@ function authorizeLowRolePut(current, incoming, role) {
       if (am[i].from !== "staff") return deny("Appended chat messages must be staff replies.");
     }
   }
+  // NDR contact log is append-only.
+  for (const [id, before] of cur.shipments) {
+    const after = inc.shipments.get(id); if (!after) continue;
+    const bl = before.ndrLog || [], al = after.ndrLog || [];
+    if (al.length < bl.length || bl.some((t, i) => JSON.stringify(t) !== JSON.stringify(al[i]))) {
+      return deny("NDR contact history cannot be rewritten.");
+    }
+  }
   // Purchase orders: receivedLines append-only (warehouse receiving).
   for (const [id, before] of cur.purchaseOrders) {
     const after = inc.purchaseOrders.get(id); if (!after) continue;
@@ -979,14 +1711,34 @@ function authorizeLowRolePut(current, incoming, role) {
       }
       if (before.status === "packed" && after.status === "shipped") expect("sale", id, after.items);
       if (after.status === "cancelled" && before.status !== "cancelled" &&
-          (before.stockReserved || ["confirmed", "packed"].includes(before.status))) {
+          before.stockReserved) {
         expect("release", id, after.items);
+      }
+      // Legacy unreserved order reserved at pack/dispatch (core fix):
+      // reservation ledger must accompany the transition.
+      if (!before.stockReserved && after.stockReserved &&
+          ((before.status === "confirmed" && after.status === "packed") ||
+           (before.status === "packed" && after.status === "shipped"))) {
+        expect("reservation", id, after.items);
       }
     }
     for (const [id, before] of cur.returns) {
       const after = inc.returns.get(id); if (!after) continue;
       if (before.status === "pending_inspection" && after.status === "approved") {
         expect(after.disposition === "quarantine" ? "return_quarantine" : "return_restock", id, after.items);
+      }
+      const bHold = before.exchangeHold, aHold = after.exchangeHold;
+      if (aHold && aHold.status === "held" && !(bHold && bHold.status === "held")) {
+        expect("reservation", id, [aHold]);
+      }
+      if (bHold && bHold.status === "held" && aHold &&
+          ["released", "expired"].includes(aHold.status)) {
+        expect("release", id, [bHold]);
+      }
+    }
+    for (const r of newRecs.returns) {
+      if (r.exchangeHold && r.exchangeHold.status === "held") {
+        expect("reservation", r.id, [r.exchangeHold]);
       }
     }
     for (const [id, before] of cur.shipments) {
@@ -1033,10 +1785,166 @@ function authorizeLowRolePut(current, incoming, role) {
   }
   return null;
 }
-async function handleAdmin(db, req, path) {
+/* Sync caps (P0-2): append-only history (events/audit/ledger) rides in
+   every state payload and would eventually brick admin saves at the
+   6 MB body cap. GET returns the most recent slice with an honest
+   truncated flag + totals; full history is paginated via
+   GET /api/admin/history. On PUT the server reconstructs the full
+   append-only list from the client's slice + its appends, so a capped
+   client can never delete history by saving.
+   Lane E scale Phase-0: events are already capped here (5000 + payload
+   budget shrink), so excluding them from admin GET was evaluated and
+   deliberately NOT done — admin analytics/conversion reads state.events
+   (core.js), and exclusion would silently zero those views until a
+   paginated-events UI exists. The remaining scale wall is orders/
+   customers/ledger in the full-state payload (benchmark ~2163 orders);
+   that needs the migration plan, not an events cut. */
+const SYNC_CAPS = { events: 5000, audit: 3000, ledger: 8000 };
+const SYNC_PAYLOAD_BUDGET = 5_000_000;
+function capStateForSync(state) {
+  const caps = { ...SYNC_CAPS };
+  let capped, bytes;
+  while (true) {
+    capped = { ...state };
+    for (const k of Object.keys(caps)) {
+      const list = state[k] || [];
+      if (list.length > caps[k]) capped[k] = list.slice(-caps[k]);
+    }
+    bytes = JSON.stringify(capped).length;
+    if (bytes <= SYNC_PAYLOAD_BUDGET || Math.max(...Object.values(caps)) <= 100) break;
+    for (const k of Object.keys(caps)) caps[k] = Math.max(100, Math.floor(caps[k] / 4));
+  }
+  const truncated = {};
+  for (const k of Object.keys(caps)) {
+    const total = (state[k] || []).length;
+    if (total > capped[k].length) truncated[k] = { returned: capped[k].length, total };
+  }
+  return { state: capped, sync: { truncated, caps, payloadBytesApprox: bytes } };
+}
+function reconstructAppendOnly(currentList, incomingList, keyFn) {
+  const cur = currentList || [], inc = incomingList || [];
+  if (!Array.isArray(inc) || !cur.length) return inc;
+  const curKeys = cur.map(keyFn), incKeys = inc.map(keyFn);
+  // Candidate overlaps: inc[k-1] aligns with cur's last entry.
+  for (let k = Math.min(cur.length, inc.length); k >= 1; k--) {
+    if (incKeys[k - 1] !== curKeys[cur.length - 1]) continue;
+    let match = true;
+    for (let i = 0; i < k; i++) {
+      if (incKeys[i] !== curKeys[cur.length - k + i]) { match = false; break; }
+    }
+    if (!match) continue;
+    // Accept only a real capped slice (>=100) or a pure slice with no
+    // appends; small accidental alignments fall through to the normal
+    // prefix/deletion checks instead of inventing appends.
+    if (k >= 100 || k === inc.length) return [...cur, ...inc.slice(k)];
+    return inc;
+  }
+  return inc;
+}
+async function handleAdmin(db, req, path, env) {
   const user = await authUser(db, req);
   if (!user) return fail(req, 401, "Please sign in.");
   await ensureSeed(db);
+  if (path === "/api/admin/monitoring" && req.method === "GET") {
+    if (!roleCan(user.role, "monitoring"))
+      return fail(req, 403, "Your role cannot view monitoring.");
+    return json(req, 200, { ok: true, monitoring: await monitoringReport(db, env) });
+  }
+  if (path === "/api/admin/snapshot" && req.method === "POST") {
+    if (user.role !== "owner") return fail(req, 403, "Only the owner can create a backup snapshot.");
+    const snap = await withWriteLock(db, async (lockToken) => createSnapshot(db, user.name, lockToken));
+    return json(req, 201, { ok: true, snapshot: snap });
+  }
+  if (path === "/api/admin/snapshot" && req.method === "GET") {
+    if (user.role !== "owner") return fail(req, 403, "Only the owner can view backup snapshots.");
+    await ensureBackendSchema(db);
+    const rows = await db.prepare(
+      "SELECT id,created_at,created_by,state_version,bytes,sha256 FROM snapshots ORDER BY created_at DESC LIMIT 10").all();
+    return json(req, 200, { ok: true, snapshots: rows.results });
+  }
+  if (path.startsWith("/api/admin/snapshot/") && path.endsWith("/export") && req.method === "GET") {
+    /* Offsite copy route (owner-only): returns the stored snapshot bytes
+       verbatim as a file download, so sha256(file) == the sha256 in the
+       snapshot list / X-Snapshot-Sha256 header. Integrity is re-verified
+       before serving; a mismatch is a loud 500, never a silent bad copy.
+       id may be "latest". Procedure: RUNBOOK_2026-12-10.md. */
+    if (user.role !== "owner") return fail(req, 403, "Only the owner can export a backup snapshot.");
+    if (!(await rateLimit(db, req, "snapshot_export", 30, 3600 * 1000)))
+      return fail(req, 429, "Too many snapshot exports. Please wait and try again.");
+    await ensureBackendSchema(db);
+    const id = cap(path.slice("/api/admin/snapshot/".length, -"/export".length), 60);
+    const row = id === "latest"
+      ? await db.prepare("SELECT id,created_at,bytes,sha256,data FROM snapshots ORDER BY created_at DESC LIMIT 1").first()
+      : await db.prepare("SELECT id,created_at,bytes,sha256,data FROM snapshots WHERE id=?").bind(id).first();
+    if (!row) return fail(req, 404, "Snapshot not found.");
+    if ((await sha256Hex(row.data)) !== row.sha256) {
+      logEvent("error", "snapshot_integrity_failed", { method: req.method, path, status: 500, code: "snapshot_integrity_failed" });
+      return fail(req, 500, "Snapshot integrity check failed. Do not use this snapshot; create a fresh one and investigate.");
+    }
+    try { // export audit in meta (no state-version bump); best-effort
+      const prev = JSON.parse((await metaGet(db, "snapshotExportAudit")) || "[]");
+      prev.push({ at: nowIso(), by: user.name, snapshotId: row.id });
+      await metaSet(db, "snapshotExportAudit", JSON.stringify(prev.slice(-200)));
+    } catch (e) { /* audit failure must not block the owner's backup */ }
+    return new Response(row.data, { status: 200, headers: {
+      "Content-Type": "application/json", "Cache-Control": "no-store",
+      "Content-Disposition": 'attachment; filename="vaanijyam-snapshot-' + row.id + '.json"',
+      "X-Snapshot-Id": row.id, "X-Snapshot-Sha256": row.sha256,
+      "X-Snapshot-Created-At": row.created_at,
+      "Access-Control-Expose-Headers": "Content-Disposition,X-Snapshot-Id,X-Snapshot-Sha256,X-Snapshot-Created-At",
+      "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+      "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+      "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+      ...corsHeaders(req) } });
+  }
+  if (path.startsWith("/api/admin/snapshot/") && req.method === "GET") {
+    if (user.role !== "owner") return fail(req, 403, "Only the owner can download a backup snapshot.");
+    await ensureBackendSchema(db);
+    const id = cap(path.slice("/api/admin/snapshot/".length), 60);
+    const row = await db.prepare("SELECT data FROM snapshots WHERE id=?").bind(id).first();
+    if (!row) return fail(req, 404, "Snapshot not found.");
+    return json(req, 200, { ok: true, snapshot: JSON.parse(row.data) });
+  }
+  if (path === "/api/admin/cod-expiry/run" && req.method === "POST") {
+    if (!roleCan(user.role, "codExpiry")) return fail(req, 403, "Your role cannot run COD expiry.");
+    const out = await sweepExpiredCod(db);
+    return json(req, 200, { ok: true, expired: out.expired });
+  }
+  if (path === "/api/admin/history" && req.method === "GET") {
+    if (!roleCan(user.role, "history"))
+      return fail(req, 403, "Your role cannot view full history.");
+    const q = new URL(req.url).searchParams;
+    const tables = { audit: ["audit_log", "seq ASC"], ledger: ["stock_ledger", "rowid ASC"], events: ["analytics_events", "rowid ASC"] };
+    const entry = tables[q.get("collection") || ""];
+    if (!entry) return fail(req, 422, "collection must be audit, ledger or events.");
+    const limit = Math.max(1, Math.min(500, parseInt(q.get("limit") || "100", 10) || 100));
+    const offset = Math.max(0, parseInt(q.get("offset") || "0", 10) || 0);
+    const totalRow = await db.prepare(`SELECT COUNT(*) AS n FROM ${entry[0]}`).first();
+    const rows = await db.prepare(`SELECT data FROM ${entry[0]} ORDER BY ${entry[1]} LIMIT ? OFFSET ?`)
+      .bind(limit, offset).all();
+    let records = rows.results.map(r => JSON.parse(r.data));
+    if (!roleCan(user.role, "historyPii")) { // everyone except owner, manager included
+      // History is an audit/stock/event log, not a contact book: these
+      // roles keep the records (they need order/stock context) but known
+      // customer PII and generic phone/email patterns are scrubbed, and
+      // standalone PINs in free-text detail/note fields are masked.
+      // Only owner history stays unmasked; manager history is masked
+      // under the safe-default restriction (see ROLE_PERMISSIONS).
+      const { state: fullState } = await loadState(db);
+      const pii = collectPiiStrings(fullState);
+      const maskPin = (v) => typeof v === "string"
+        ? v.replace(/(?<!\d)[1-9]\d{5}(?!\d)/g, "[masked]") : v;
+      records = scrubPii(records, pii).map(rec => {
+        if (!rec || typeof rec !== "object") return rec;
+        const out = { ...rec };
+        for (const f of ["detail", "note", "title"]) if (f in out) out[f] = maskPin(out[f]);
+        return out;
+      });
+    }
+    return json(req, 200, { ok: true, collection: q.get("collection"), records,
+      total: totalRow.n, limit, offset, hasMore: offset + records.length < totalRow.n });
+  }
   if (path === "/api/copilot" && req.method === "POST") {
     if (!(await rateLimit(db, req, "copilot", 60, 3600 * 1000)))
       return fail(req, 429, "Too many Copilot questions. Please wait and try again.");
@@ -1045,7 +1953,12 @@ async function handleAdmin(db, req, path) {
     if (!question) return fail(req, 422, "Please ask a question.");
     const { state } = await loadState(db);
     state.today = istToday();
-    const result = Core.copilotAnswer(state, question, user.role);
+    // Manager Copilot runs on the same finance/PII-filtered state the
+    // manager can see, with a non-finance core role, so answers can
+    // neither leak revenue/PII nor report masked zeros as real figures.
+    const copilotState = user.role === "manager" ? filterStateForRole(state, user.role) : state;
+    const copilotRole = user.role === "manager" ? "staff" : user.role;
+    const result = Core.copilotAnswer(copilotState, question, copilotRole);
     // Audit: intent + role + time only. Question text is never stored
     // (it may contain PII typed by the user).
     try {
@@ -1056,32 +1969,54 @@ async function handleAdmin(db, req, path) {
     return json(req, 200, { ok: true, ...result });
   }
   if (path === "/api/admin/state" && req.method === "GET") {
+    await sweepExpiredCod(db).catch(() => {});
     const { state, version } = await loadState(db);
     const today = istToday();
     if (state.today < today) { state.today = today; await metaSet(db, "today", today); }
     state.currentActor = user.name;
-    return json(req, 200, { ok: true, state: filterStateForRole(state, user.role), version, user });
+    const capped = capStateForSync(state);
+    return json(req, 200, { ok: true, state: filterStateForRole(capped.state, user.role), version, user, sync: capped.sync });
   }
   if (path === "/api/admin/state" && req.method === "PUT") {
     if (user.role === "viewer") return fail(req, 403, "Viewer accounts are read-only.");
-    const b = await readBody(req, 6_000_000);
+    let b;
+    try { b = await readBody(req, 6_000_000); }
+    catch (e) {
+      if (e && e.status === 413) {
+        logEvent("warn", "state_too_large", { method: req.method, path, status: 413, code: "state_too_large" });
+        return json(req, 413, { ok: false, code: "state_too_large",
+          error: "Workspace payload is over the 6 MB save limit. Reload the admin (history is capped and paginated via /api/admin/history) and save again; no data was changed." });
+      }
+      throw e;
+    }
     const incoming = b.state;
     if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return fail(req, 422, "Missing state.");
-    return await withWriteLock(db, async () => {
+    return await withWriteLock(db, async (lockToken) => {
       const { state: current, version } = await loadState(db);
       if (b.version !== version)
         return json(req, 409, { ok: false, error: "state_conflict", version });
       // Server-owned collections: analytics events are append-only and are
       // never deleted/rewritten by an admin save.
       incoming.events = current.events;
+      // Capped-sync reconstruction: a client that loaded a truncated
+      // audit/ledger slice saves slice+appends; restore full history so
+      // the save cannot delete the truncated prefix.
+      incoming.audit = reconstructAppendOnly(current.audit, incoming.audit,
+        a => JSON.stringify([a && a.at, a && a.actor, a && a.action, a && a.ref]));
+      incoming.ledger = reconstructAppendOnly(current.ledger, incoming.ledger,
+        e => e && e.id);
       for (const k of STRIPPED[user.role] || []) incoming[k] = current[k];
-      if (user.role === "warehouse") {
-        // Warehouse GET payload is PII-masked/scrubbed; restore masked
-        // data server-side so a legitimate save neither wipes PII nor
-        // trips protected-collection checks on scrubbed strings.
+      if (user.role === "warehouse" || user.role === "marketer" || user.role === "manager") {
+        // Manager/warehouse/marketer GET payload is PII-masked/scrubbed; restore
+        // masked data server-side so a legitimate save neither wipes PII
+        // nor trips protected-collection checks on scrubbed strings.
         // Protected collections are restored whole (tamper = no-op).
-        for (const k of PROTECTED.warehouse) {
-          if (k !== "backupLog") incoming[k] = current[k];
+        for (const k of PROTECTED[user.role]) {
+          // settings is not restored whole: saved views / notification
+          // reads / Copilot draft proposals are authorised by the
+          // settings-diff gate below (festival + store settings stay
+          // protected there).
+          if (k !== "backupLog" && k !== "settings") incoming[k] = current[k];
         }
         if (Array.isArray(incoming.audit) && incoming.audit.length >= current.audit.length) {
           incoming.audit = [...current.audit, ...incoming.audit.slice(current.audit.length)];
@@ -1113,7 +2048,8 @@ async function handleAdmin(db, req, path) {
           });
         }
         restore("orders", ["customerName", "customerPhone", "deliveryAddress", "deliveryCity", "deliveryPin", "note", "items"]);
-        restore("returns", ["note", "items"]);
+        restore("returns", ["note", "items", "creditAmount", "creditRestoreAmount"]);
+        restore("vendors", ["phone", "email"]);
         restore("customerNotes", ["text"]);
         restore("feedback", ["comment"]);
         restore("tasks", ["title"]);
@@ -1126,9 +2062,49 @@ async function handleAdmin(db, req, path) {
           const timeline = r.timeline.map((t, i) => i < c.timeline.length ? c.timeline[i] : t);
           return { ...r, timeline };
         });
+        // COD attempt / NDR contact logs: same scrubbed-prefix restore.
+        incoming.orders = (incoming.orders || []).map(r => {
+          const c = curOrders.get(r.id);
+          if (!c || !r.confirmation || !c.confirmation ||
+              !Array.isArray(r.confirmation.attempts) || !Array.isArray(c.confirmation.attempts)) return r;
+          const attempts = r.confirmation.attempts.map((t, i) =>
+            i < c.confirmation.attempts.length ? c.confirmation.attempts[i] : t);
+          return { ...r, confirmation: { ...r.confirmation, attempts } };
+        });
+        const curShipments = new Map((current.shipments || []).map(r => [r.id, r]));
+        incoming.shipments = (incoming.shipments || []).map(r => {
+          const c = curShipments.get(r.id);
+          if (!c || !Array.isArray(r.ndrLog) || !Array.isArray(c.ndrLog)) return r;
+          const ndrLog = r.ndrLog.map((t, i) => i < c.ndrLog.length ? c.ndrLog[i] : t);
+          return { ...r, ndrLog, alternatePhone: c.alternatePhone && r.alternatePhone === c.alternatePhone ? c.alternatePhone : r.alternatePhone };
+        });
+        // Generic masked-string restore for every existing record
+        // (campaigns, content, templates, tasks, ...): scrubbed free
+        // text can never overwrite the real text on save-back.
+        for (const k of ALL_COLLECTIONS) {
+          if (!Array.isArray(incoming[k]) || !Array.isArray(current[k])) continue;
+          const curById = new Map(current[k].filter(r => r && r.id != null).map(r => [r.id, r]));
+          incoming[k] = incoming[k].map(r =>
+            r && curById.has(r.id) ? restoreMaskedStrings(curById.get(r.id), r) : r);
+        }
+        if (user.role === "manager")
+          incoming.settings = restoreMaskedStrings(current.settings, incoming.settings);
+      }
+      // Settings sub-objects (saved views, notification reads, festival,
+      // Copilot drafts) are role-gated by core: low roles may only touch
+      // their own views/reads and append unapproved drafts; only the
+      // owner can approve/reject a draft. This replaces the blanket
+      // "settings" protected-collection check for every non-owner.
+      if (user.role !== "owner") {
+        const settingsError = Core.authorizeSettingsDiff
+          ? Core.authorizeSettingsDiff(current.settings, incoming.settings, user.role, user.name)
+          : (JSON.stringify(incoming.settings ?? null) !== JSON.stringify(current.settings ?? null)
+              ? "Your role cannot change settings." : null);
+        if (settingsError) return fail(req, 403, settingsError);
       }
       for (const key of PROTECTED[user.role] || []) {
-        if (key === "backupLog") continue; // append-only check below
+        if (key === "backupLog" || key === "settings") continue; // append-only / settings-diff checks
+
         if (JSON.stringify(incoming[key] ?? null) !== JSON.stringify(current[key] ?? null))
           return fail(req, 403, "Your role (" + user.role + ") cannot change " + key + ".");
       }
@@ -1178,9 +2154,13 @@ async function handleAdmin(db, req, path) {
         detail: "Saved by " + user.name + " (" + user.role + "); changed: " + (changed.join(", ") || "none") };
       incoming.audit = [...(incoming.audit || []), serverAudit];
       incoming.currentActor = user.name;
-      if (!(await casVersion(db, version)))
-        return json(req, 409, { ok: false, error: "state_conflict", version });
-      await saveState(db, incoming);
+      try {
+        await saveStateAtomic(db, incoming, { current, expectedVersion: version, lockToken });
+      } catch (e) {
+        if (e.code === "state_conflict")
+          return json(req, 409, { ok: false, error: "state_conflict", version });
+        throw e;
+      }
       return json(req, 200, { ok: true, version: version + 1, serverAudit, restampedAudit: appended });
     });
   }
@@ -1188,8 +2168,11 @@ async function handleAdmin(db, req, path) {
     if (user.role !== "owner") return fail(req, 403, "Only the owner can reset sample data.");
     const b = await readBody(req, 10000);
     if (b.confirm !== "RESET") return fail(req, 422, "Please confirm the reset.");
-    return await withWriteLock(db, async () => {
+    return await withWriteLock(db, async (lockToken) => {
       const { state: current, version } = await loadState(db);
+      const currentClone = clone(current);
+      // Pre-reset snapshot: if this fails, the reset does not proceed.
+      const snapshot = await createSnapshot(db, user.name, lockToken);
       const purged = Core.purgeDemo(current);
       purged.today = istToday();
       purged.currentActor = user.name;
@@ -1197,18 +2180,32 @@ async function handleAdmin(db, req, path) {
         { at: istToday(), actor: user.name, action: "reset_demo", ref: "workspace", detail: "Sample records removed; real records, settings and price edits preserved" }];
       const check = Core.validateState(purged);
       if (!check.ok) return fail(req, 422, "Reset would produce invalid data and was not applied: " + (check.errors || []).slice(0, 3).join("; "));
-      if (!(await casVersion(db, version))) return fail(req, 409, "Workspace changed. Please retry.");
-      await saveState(db, purged);
-      return json(req, 200, { ok: true, version: version + 1 });
+      try {
+        await saveStateAtomic(db, purged, { current: currentClone, expectedVersion: version, lockToken });
+      } catch (e) {
+        if (e.code === "state_conflict") return fail(req, 409, "Workspace changed. Please retry.");
+        throw e;
+      }
+      return json(req, 200, { ok: true, version: version + 1, snapshotId: snapshot.id });
     });
   }
   if (path === "/api/admin/export" && req.method === "GET") {
-    if (!["owner", "manager"].includes(user.role)) return fail(req, 403, "Your role cannot export data.");
-    return await withWriteLock(db, async () => {
+    // Owner-only: export is the full unmasked workspace, so no
+    // non-owner role — manager included — may bulk-download it.
+    if (!roleCan(user.role, "export")) return fail(req, 403, "Only the owner can export data.");
+    return await withWriteLock(db, async (lockToken) => {
       const { state, version } = await loadState(db);
+      const current = clone(state);
       state.audit = [...(state.audit || []), { at: istToday(), actor: user.name, action: "export_generated", ref: "workspace", detail: "Full server export by " + user.name }];
-      if (await casVersion(db, version)) await saveState(db, state, ["audit"]);
-      return json(req, 200, { ok: true, exportedAt: nowIso(), exportedBy: user.name, state });
+      let auditRecorded = true;
+      try {
+        await saveStateAtomic(db, state, { only: ["audit"], current, expectedVersion: version, lockToken });
+      } catch (e) {
+        if (e.code !== "state_conflict") throw e;
+        auditRecorded = false;
+        state.audit = current.audit;
+      }
+      return json(req, 200, { ok: true, exportedAt: nowIso(), exportedBy: user.name, auditRecorded, state });
     });
   }
   return fail(req, 404, "Not found.");
@@ -1223,10 +2220,30 @@ export default {
       if (path === "/api/health" && req.method === "GET") {
         let dbOk = true;
         try { await db.prepare("SELECT 1").first(); } catch { dbOk = false; }
-        return json(req, 200, { ok: true, service: "vaanijyam-api", db: dbOk, time: nowIso() });
+        // Public + PII-free. 503 when the DB check fails so an external
+        // uptime monitor alerts on status code alone; detail (snapshot
+        // age, login failures, money/stock checks) is owner/manager-only
+        // at GET /api/admin/monitoring.
+        return json(req, dbOk ? 200 : 503, { ok: dbOk, service: "vaanijyam-api",
+          status: dbOk ? "ok" : "degraded", db: dbOk, checks: { db: dbOk },
+          time: nowIso(),
+          integrations: { turnstile: turnstileStatus(env),
+            paymentGateway: "not_connected", whatsapp: "not_connected",
+            courier: "not_connected",
+            ownerNotification: ownerNotificationStatus(env),
+            apiErrorTracking: "not_connected" } });
+      }
+      if (path === "/api/config" && req.method === "GET") {
+        /* Public storefront config. The Turnstile site key is public by
+           design; the secret never leaves the Worker. status is honest:
+           not_connected / partially_configured / connected. */
+        return json(req, 200, { ok: true,
+          turnstile: { status: turnstileStatus(env), siteKey: turnstileSiteKey(env) } },
+          { "Cache-Control": "public, max-age=60" });
       }
       if (path === "/api/catalogue" && req.method === "GET") {
         await ensureSeed(db);
+        await sweepExpiredCod(db).catch(() => {});
         const { state } = await loadState(db, ["products", "ledger"]);
         const balMap = Core.ledgerBalances ? Core.ledgerBalances(state) : null;
         const products = state.products.filter(p => p.visible !== false).map(p => ({
@@ -1242,16 +2259,66 @@ export default {
         }));
         return json(req, 200, { ok: true, products }, { "Cache-Control": "public, max-age=60" });
       }
-      if (path === "/api/orders" && req.method === "POST") return await handleOrder(db, req);
-      if (path === "/api/leads" && req.method === "POST") return await handleLead(db, req);
+      if (path === "/api/orders" && req.method === "POST") return await handleOrder(db, req, env);
+      if (path === "/api/leads" && req.method === "POST") return await handleLead(db, req, env);
       if (path === "/api/events" && req.method === "POST") return await handleEvents(db, req);
+      if (path.startsWith("/api/webhooks/")) return await handleWebhook(db, req, path);
       if (path.startsWith("/api/auth/")) return await handleAuth(db, req, path);
-      if (path.startsWith("/api/admin/")) return await handleAdmin(db, req, path);
+      if (path.startsWith("/api/admin/") || path === "/api/copilot") return await handleAdmin(db, req, path, env);
       return fail(req, 404, "Not found.");
     } catch (e) {
-      if (e && e.status) return fail(req, e.status, e.message);
-      console.error("api_error", path);
+      if (e && e.status) {
+        if (e.status >= 500)
+          logEvent("error", "api_error", { method: req.method, path, status: e.status, code: e.code || "internal_error" });
+        return fail(req, e.status, e.message);
+      }
+      logEvent("error", "api_error", { method: req.method, path, status: 500, code: (e && e.code) || "internal_error" });
       return fail(req, 500, "Server error. Please try again.");
     }
+  },
+  /* Cron entry point. Trigger is configured at deploy by
+     deploy_backend.py (PUT .../schedules, hourly "0 * * * *") and mirrored
+     in backend/wrangler.toml [triggers]. Each run expires unverified COD
+     reservations and runs retention cleanup (cleanupRetention); a
+     snapshot is taken only when the newest is >24h old,
+     so snapshots stay daily even on the hourly trigger. If the trigger is
+     ever removed this never fires — opportunistic/manual sweeps and manual
+     snapshots still work, but daily snapshots stop (see runbook). */
+  async scheduled(event, env, ctx) {
+    const db = env.DB;
+    const run = async () => {
+      let stage = "seed";
+      try {
+        await ensureSeed(db);
+        stage = "cod_expiry";
+        // A sweep failure must not block the daily snapshot; log + continue.
+        await sweepExpiredCod(db).catch(() =>
+          logEvent("warn", "cod_expiry_failed", { code: "cod_expiry_failed", stage }));
+        stage = "retention";
+        // Hourly retention cleanup (rate_limits/login_attempts/sessions/
+        // idempotency) — primary driver, independent of storefront
+        // traffic. Failure logs and retries next hour; never blocks
+        // the daily snapshot below.
+        await cleanupRetention(db).catch(() =>
+          logEvent("warn", "retention_failed", { code: "retention_failed", stage }));
+        stage = "snapshot";
+        await ensureBackendSchema(db);
+        const last = await db.prepare("SELECT created_at FROM snapshots ORDER BY created_at DESC LIMIT 1").first();
+        if (!last || Date.now() - Date.parse(last.created_at) > 24 * 3600 * 1000)
+          await withWriteLock(db, async (lockToken) => createSnapshot(db, "scheduled", lockToken));
+        stage = "monitoring";
+        const report = await monitoringReport(db, env);
+        await notifyOwnerAlerts(db, env, report.alerts);
+      } catch (e) {
+        // Loud, structured, PII-free; notify (if connected) then rethrow
+        // so the cron run itself is marked failed, never silently green.
+        logEvent("error", stage === "snapshot" ? "backup_failed" : "scheduled_failed",
+          { code: stage === "snapshot" ? "backup_failed" : "scheduled_failed", stage });
+        await notifyOwnerAlerts(db, env, [{ code: stage === "snapshot" ? "backup_failed" : "scheduled_failed",
+          severity: "critical", value: null, threshold: null }]).catch(() => {});
+        throw e;
+      }
+    };
+    if (ctx && ctx.waitUntil) ctx.waitUntil(run()); else await run();
   },
 };

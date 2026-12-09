@@ -7,7 +7,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const Core = require('./core.js');
-const products = require('../storefront/data/products.json');
+const products = require('../data/products.json');
 
 let passed = 0;
 const pendingChecks = [];
@@ -532,7 +532,16 @@ function main() {
     eq(f.expensesTotal, expenses);
     eq(f.codPendingCourier, codPending);
     eq(f.collectedTotal, gateway + cod);
-    eq(f.contribution, gateway + cod - expenses - refunds - credit); // store credit = liability
+    const refundsPaid = st.payments.filter(p => p.status === 'refunded')
+      .reduce((n, p) => n + p.amount, 0);
+    const redeemed = st.credits.reduce((n, c) => n + (c.redeemedAmount || 0), 0);
+    eq(f.refundsPaid, refundsPaid);
+    eq(f.cashCollected, gateway + cod);
+    eq(f.cashRetained, gateway + cod - refunds - refundsPaid);
+    eq(f.grossOrderValue, st.orders.filter(o => o.status !== 'cancelled')
+      .reduce((n, o) => n + o.total, 0));
+    eq(f.profit, null); // profit-incomplete honesty: never a number
+    eq(f.contribution, gateway + cod - expenses - refunds - refundsPaid - credit - redeemed);
     assert.ok(f.gatewayCollected > 0 && f.codCollected > 0 && f.refundsPending > 0);
     assert.deepStrictEqual(f.missingCosts, ['Product cost', 'Ad spend']);
     eq(f.complete, false);
@@ -1655,7 +1664,7 @@ function main() {
 
   check('veto-fix HIGH-1: cart refresh corrects stale price + purges fake-image no-photo line', () => {
     const vm = require('vm');
-    const storeSrc = fs.readFileSync(path.join(__dirname, '..', 'storefront', 'assets', 'js', 'store.js'), 'utf8');
+    const storeSrc = fs.readFileSync(path.join(__dirname, '..', 'assets', 'js', 'store.js'), 'utf8');
     assert.ok(!/hit = null, lower =/.test(storeSrc), 'undeclared lower must stay fixed');
     const storage = {};
     const sandbox = {
@@ -1710,8 +1719,8 @@ function main() {
   check('veto-fix MED/HIGH-2: admin static regressions (segments, sample conditionals, 360 open order, chevron)', () => {
     const ui = fs.readFileSync(path.join(__dirname, 'admin.js'), 'utf8');
     const css = fs.readFileSync(path.join(__dirname, 'admin.css'), 'utf8');
-    const checkout = fs.readFileSync(path.join(__dirname, '..', 'storefront', 'assets', 'js', 'checkout.js'), 'utf8');
-    const cartJs = fs.readFileSync(path.join(__dirname, '..', 'storefront', 'assets', 'js', 'cart.js'), 'utf8');
+    const checkout = fs.readFileSync(path.join(__dirname, '..', 'assets', 'js', 'checkout.js'), 'utf8');
+    const cartJs = fs.readFileSync(path.join(__dirname, '..', 'assets', 'js', 'cart.js'), 'utf8');
     assert.ok(ui.includes('segment-grid'), 'customers segment grid class');
     assert.ok(css.includes('.segment-grid .stat-hint{display:none}'), 'phone segment hint compaction');
     assert.ok(css.includes('.audit-stats .stat-hint{display:none}'), 'phone audit stat compaction');
@@ -1725,8 +1734,215 @@ function main() {
     assert.ok(cartJs.includes('vaanijyam:cart-changed'), 'cart re-renders after refresh purge');
   });
 
+  /* ---------- Lane C P0 finance + ops (adversarial) ---------- */
+  check('P0-1 refund payout never raises contribution or netSpent', () => {
+    const st = Core.seedState(products);
+    const pick = stockedSize(st, 2);
+    const created = Core.createOrder(st, { customerId: 'C2',
+      items: [{ productId: pick.product.id, size: pick.size, qty: 1 }], paymentMethod: 'Prepaid' });
+    assert.ok(created.ok, created.error);
+    assert.ok(Core.transitionOrder(st, created.order.id, 'capture_prepaid').ok);
+    const before = Core.financeSummary(st).contribution;
+    const netBefore = Core.customerSummary(st, 'C2').netSpent;
+    assert.ok(Core.transitionOrder(st, created.order.id, 'cancel').ok);
+    const pending = Core.financeSummary(st);
+    eq(pending.contribution, before - created.order.total);
+    eq(Core.customerSummary(st, 'C2').netSpent, netBefore - created.order.total);
+    const pay = st.payments.find(x => x.orderId === created.order.id && x.status === 'refund_pending');
+    assert.ok(pay);
+    assert.ok(Core.recordRefund(st, pay.id, { method: 'UPI', ref: 'TEST-1' }).ok);
+    const after = Core.financeSummary(st);
+    eq(after.contribution, pending.contribution); // payout is neutral, not a raise
+    eq(after.refundsPaid, pending.refundsPaid + created.order.total);
+    eq(after.refundsPending, pending.refundsPending - created.order.total);
+    eq(Core.customerSummary(st, 'C2').netSpent, netBefore - created.order.total);
+    // Segment money is net retained, recomputed per member.
+    for (const seg of Core.segmentSummary(st)) {
+      eq(seg.collectedRevenue, seg.customerIds.reduce(
+        (n, id) => n + Core.customerSummary(st, id).netSpent, 0), seg.key);
+    }
+  });
+
+  check('P0-2 credit redemption never creates contribution', () => {
+    const st = Core.seedState(products);
+    const credit = st.credits[0];
+    const before = Core.financeSummary(st).contribution;
+    const pick = stockedSize(st, 3);
+    const created = Core.createOrder(st, { customerId: credit.customerId,
+      items: [{ productId: pick.product.id, size: pick.size, qty: 2 }], paymentMethod: 'COD' });
+    assert.ok(created.ok, created.error);
+    assert.ok(created.order.total >= credit.amount);
+    assert.ok(Core.redeemCredit(st, credit.id, created.order.id, credit.amount).ok);
+    const f = Core.financeSummary(st);
+    eq(f.storeCreditOutstanding, 0);
+    eq(f.storeCreditRedeemed, credit.amount);
+    eq(f.contribution, before); // redemption is neutral
+    eq(Core.customerSummary(st, credit.customerId).netSpent, 0);
+  });
+
+  check('P0-3 return credit capped at cash paid (COD shortfall)', () => {
+    const st = Core.seedState(products);
+    const pick = stockedSize(st, 2);
+    const created = Core.createOrder(st, { customerId: 'C3',
+      items: [{ productId: pick.product.id, size: pick.size, qty: 1 }], paymentMethod: 'COD' });
+    assert.ok(created.ok, created.error);
+    const o = created.order;
+    for (const a of ['confirm', 'verify_cod', 'pack', 'ship', 'deliver']) {
+      assert.ok(Core.transitionOrder(st, o.id, a).ok, a);
+    }
+    const collected = o.total - 400;
+    assert.ok(Core.transitionOrder(st, o.id, 'collect_cod',
+      { amountCollected: collected, shortfallReason: 'customer paid part' }).ok);
+    const ret = Core.createReturn(st, o.id);
+    assert.ok(ret.ok, ret.error);
+    eq(ret['return'].creditAmount, collected); // not full item total
+    const insp = Core.inspectReturn(st, ret['return'].id, 'approve', 'restock');
+    assert.ok(insp.ok, insp.error);
+    eq(insp.credit.amount, collected);
+  });
+
+  check('P0-3 half-credit order: new credit = cash portion, original credit restored, no minting', () => {
+    const st = Core.seedState(products);
+    const credit = st.credits[0]; // 995, customer C1
+    const pick = stockedSize(st, 3);
+    const created = Core.createOrder(st, { customerId: credit.customerId,
+      items: [{ productId: pick.product.id, size: pick.size, qty: 2 }], paymentMethod: 'Prepaid' });
+    assert.ok(created.ok, created.error);
+    const o = created.order;
+    assert.ok(o.total > credit.amount);
+    assert.ok(Core.redeemCredit(st, credit.id, o.id, credit.amount).ok);
+    assert.ok(Core.transitionOrder(st, o.id, 'capture_prepaid').ok);
+    for (const a of ['confirm', 'pack', 'ship', 'deliver']) {
+      assert.ok(Core.transitionOrder(st, o.id, a).ok, a);
+    }
+    const ret = Core.createReturn(st, o.id);
+    assert.ok(ret.ok, ret.error);
+    eq(ret['return'].creditAmount, o.total - credit.amount);
+    eq(ret['return'].creditRestoreAmount, credit.amount);
+    const insp = Core.inspectReturn(st, ret['return'].id, 'approve', 'restock');
+    assert.ok(insp.ok, insp.error);
+    eq(insp.credit.amount, o.total - credit.amount);
+    eq(insp.creditRestored, credit.amount);
+    eq(credit.balance, credit.amount); // original credit whole again
+    // Total credit held equals exactly what was tendered, never more.
+    eq(Core.customerCreditBalance(st, credit.customerId), o.total);
+  });
+
+  check('P0-4 gross order value labelled; unpaid COD never in collected; profit incomplete', () => {
+    const st = Core.seedState(products);
+    const f0 = Core.financeSummary(st);
+    assert.ok(f0.grossOrderValue > f0.cashCollected);
+    assert.ok(/not collected cash or profit/.test(f0.definitions.grossOrderValue));
+    eq(f0.profit, null); eq(f0.complete, false);
+    const pick = stockedSize(st, 2);
+    const created = Core.createOrder(st, { customerId: 'C4',
+      items: [{ productId: pick.product.id, size: pick.size, qty: 1 }], paymentMethod: 'COD' });
+    assert.ok(created.ok, created.error);
+    const f1 = Core.financeSummary(st);
+    eq(f1.grossOrderValue, f0.grossOrderValue + created.order.total);
+    eq(f1.cashCollected, f0.cashCollected);
+    eq(f1.contribution, f0.contribution);
+    const sales = Core.salesSeries(st, 14);
+    assert.ok(sales.every(d => d.grossOrderValue === d.value));
+    assert.ok(Core.leadSourceSummary(st).every(r => r.grossOrderValue === r.revenue));
+  });
+
+  check('P0-5 COD pending single definition survives missing shipment / premature remitted date', () => {
+    const st = Core.seedState(products);
+    const f0 = Core.financeSummary(st);
+    assert.ok(f0.codPendingCount >= 1);
+    eq(f0.codInTransit + f0.codDeliveredUncollected, f0.codPendingCourier);
+    eq(Object.values(f0.codPendingAging).reduce((n, v) => n + v, 0), f0.codPendingCourier);
+    const rows = Core.codRemittancePending(st);
+    eq(rows.reduce((n, r) => n + r.amount, 0), f0.codPendingCourier);
+    // Remove the shipment record of a pending COD order: still pending.
+    const victim = rows[0].order.id;
+    st.shipments = st.shipments.filter(sh => sh.orderId !== victim);
+    eq(Core.financeSummary(st).codPendingCourier, f0.codPendingCourier);
+    eq(Core.codRemittancePending(st).reduce((n, r) => n + r.amount, 0), f0.codPendingCourier);
+    eq(Core.actionCounts(st).codRemittancePendingAmount, f0.codPendingCourier);
+    eq(Core.fulfilmentSummary(st).codPendingAmount, f0.codPendingCourier);
+    // Premature codRemittedDate must not hide uncollected cash either.
+    const other = Core.codRemittancePending(st).find(r => r.shipment);
+    if (other) {
+      other.shipment.codRemittedDate = st.today;
+      eq(Core.financeSummary(st).codPendingCourier, f0.codPendingCourier);
+      eq(Core.codRemittancePending(st).reduce((n, r) => n + r.amount, 0), f0.codPendingCourier);
+    }
+  });
+
+  check('ops: assignment, myQueue, ISO stamps, slaStatus (back-compat)', () => {
+    const st = Core.seedState(products);
+    const staff = st.staff.find(m => m.status === 'active' && m.roleKey === 'warehouse');
+    const order = st.orders.find(o => o.status === 'new');
+    const badAssign = Core.assignWork(st, 'order', order.id, 'Nobody Here');
+    eq(badAssign.ok, false); eq(order.assignedTo || null, null);
+    assert.ok(Core.assignWork(st, 'order', order.id, staff.id,
+      { nowIso: '2026-12-08T10:00:00.000Z' }).ok);
+    eq(order.assignedTo, staff.name); eq(order.assignee, staff.name);
+    eq(order.assignedAtIso, '2026-12-08T10:00:00.000Z');
+    assert.ok(Core.myQueue(st, staff.name).orders.some(o => o.id === order.id));
+    assert.ok(Core.assignWork(st, 'order', order.id, null).ok);
+    eq(order.assignedTo, null);
+    eq(Core.myQueue(st, staff.name).orders.some(o => o.id === order.id), false);
+    // Task assignee + priority; invalid priority/assignee create nothing.
+    const nTasks = st.tasks.length;
+    eq(Core.addTask(st, { title: 'X', priority: 'whenever' }).ok, false);
+    eq(Core.addTask(st, { title: 'X', assignee: 'Ghost' }).ok, false);
+    eq(st.tasks.length, nTasks);
+    const t = Core.addTask(st, { title: 'Call COD customer', assignee: staff.name,
+      priority: 'high', nowIso: '2026-12-08T09:00:00.000Z' });
+    assert.ok(t.ok, t.error);
+    eq(t.task.assignedTo, staff.name); eq(t.task.priority, 'high');
+    eq(t.task.createdAtIso, '2026-12-08T09:00:00.000Z');
+    eq(t.task.timestampPrecision, 'datetime');
+    // SLA: datetime precision, date-only legacy, closed, unknown.
+    const slaTask = Object.assign({}, t.task); delete slaTask.due;
+    eq(Core.slaStatus(slaTask, { now: '2026-12-08T10:00:00.000Z', slaHours: 2 }).status, 'due-soon');
+    eq(Core.slaStatus(slaTask, { now: '2026-12-08T12:00:00.000Z', slaHours: 2 }).status, 'breached');
+    const legacy = { status: 'open', createdDate: '2026-12-01', slaDueDate: '2026-12-05' };
+    const ls = Core.slaStatus(legacy, { now: '2026-12-08' });
+    eq(ls.status, 'breached'); eq(ls.precision, 'date');
+    eq(Core.slaStatus({ status: 'resolved', slaDueDate: '2026-12-01' }, { now: '2026-12-08' }).status, 'closed');
+    eq(Core.slaStatus(legacy, {}).status, 'unknown');
+    // New order carries stamps; bad assignee creates no order.
+    const pick = stockedSize(st, 2);
+    const nOrders = st.orders.length;
+    eq(Core.createOrder(st, { customerId: 'C1', assignedTo: 'Ghost',
+      items: [{ productId: pick.product.id, size: pick.size, qty: 1 }], paymentMethod: 'COD' }).ok, false);
+    eq(st.orders.length, nOrders);
+    const created = Core.createOrder(st, { customerId: 'C1', assignedTo: staff.name,
+      nowIso: '2026-12-08T11:30:00.000Z',
+      items: [{ productId: pick.product.id, size: pick.size, qty: 1 }], paymentMethod: 'COD' });
+    assert.ok(created.ok, created.error);
+    eq(created.order.createdAtIso, '2026-12-08T11:30:00.000Z');
+    eq(created.order.assignedTo, staff.name);
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+  });
+
+
   return Promise.all(pendingChecks).then(() => {
   
+  check('labelling: gross order value is never labelled Revenue in admin.js', () => {
+    const src = fs.readFileSync(path.join(__dirname, 'admin.js'), 'utf8');
+    // Internal field names (r.revenue, collectedRevenue, revenueAttributed)
+    // and the Copilot example question are not figure labels; strip them,
+    // then any remaining "revenue" is a visible label on a gross figure.
+    const offenders = src.split('\n').map((line, i) => [i + 1, line])
+      .filter(([, line]) => /revenue/i.test(line
+        .replace(/collectedRevenue/g, '')
+        .replace(/\.revenue\b/g, '')
+        .replace(/revenueAttributed/g, '')
+        .replace(/Is hafte revenue kitna hua\?/g, '')));
+    eq(offenders.length, 0,
+      'gross figure labelled Revenue at admin.js:' + offenders.map(o => o[0]).join(','));
+    eq((src.match(/#Order value/g) || []).length, 4,
+      'Intelligence/Leads/Socials tables must head gross totals #Order value');
+    assert.ok(src.includes('Order value (7D)'), 'pulse headline must say Order value (7D)');
+    assert.ok(src.includes('<small>Order value</small>'), 'today cell must say Order value');
+    assert.ok(src.includes('<span>Order value</span>'), 'last-7-days cell must say Order value');
+  });
+
   check('copilot: computed answers, evidence, refusals, role masking', () => {
     const st = Core.seedState(products);
     const sum = Core.copilotAnswer(st, 'aaj ka summary do', 'owner');
@@ -1745,6 +1961,794 @@ function main() {
     eq(Core.copilotAnswer(st, 'low stock kya hai', 'warehouse').intent, 'low-stock');
     eq(Core.copilotAnswer(st, 'leads kahan se aa rahi hain', 'marketer').intent, 'leads');
     assert.ok(Core.modulesForRole('viewer').includes('copilot'));
+  });
+
+  check('copilot R1/R2: summary money finance-only, evidence role-filtered all intents', () => {
+    const st = Core.seedState(products);
+    const nonFinance = ['staff', 'warehouse', 'sales', 'support', 'viewer', 'marketer'];
+    // Positive control: finance-permitted roles still see today's value.
+    for (const role of ['owner', 'manager']) {
+      const s = Core.copilotAnswer(st, 'aaj ka summary do', role);
+      assert.ok(s.answer.includes('₹') && s.answer.includes('order value'),
+        role + ' summary must keep finance figure: ' + s.answer);
+    }
+    // R1: no non-finance role gets today's order value/revenue in summary,
+    // consistent with the revenue/finance refusals for the same roles.
+    for (const role of nonFinance) {
+      const s = Core.copilotAnswer(st, 'aaj ka summary do', role);
+      assert.ok(!s.answer.includes('₹') && !s.answer.includes('order value'),
+        role + ' summary leaked money: ' + s.answer);
+      eq(Core.copilotAnswer(st, 'is hafte revenue kitna hua', role).intent, 'role-refused');
+      eq(Core.copilotAnswer(st, 'profit kitna hai', role).intent, 'role-refused');
+    }
+    // Orders-only roles keep the (non-money) order count.
+    assert.ok(Core.copilotAnswer(st, 'aaj ka summary do', 'viewer')
+      .answer.includes('order(s)'));
+    // R2 named regressions: marketer top-product must not link Orders,
+    // support orders-pending must not link Shipping.
+    const mktTop = Core.copilotAnswer(st, 'sabse zyada bikne wala product kaun sa hai', 'marketer');
+    eq(mktTop.intent, 'top-product');
+    assert.ok(!mktTop.evidence.some(e => e.module === 'orders'),
+      'marketer top-product evidence leaked Orders: ' + JSON.stringify(mktTop.evidence));
+    const supPack = Core.copilotAnswer(st, 'kitne orders pack karne hain', 'support');
+    eq(supPack.intent, 'orders-pending');
+    assert.ok(!supPack.evidence.some(e => e.module === 'shipping'),
+      'support orders-pending evidence leaked Shipping: ' + JSON.stringify(supPack.evidence));
+    // Empty-orders top-product branch is filtered too.
+    const empty = Core.seedState(products); empty.orders = [];
+    assert.ok(!Core.copilotAnswer(empty, 'top product batao', 'marketer')
+      .evidence.some(e => e.module === 'orders'));
+    // Full matrix: every role x every intent — evidence only to modules
+    // the role can open, and no ₹ anywhere for non-finance roles.
+    const questions = ['aaj ka summary do', 'is hafte revenue kitna hua',
+      'profit kitna hai', 'kitne orders pack karne hain', 'low stock kya hai',
+      'leads kahan se aa rahi hain', 'returns pending kitne hain',
+      'sabse zyada bikne wala product kaun sa hai', 'customer kitne hain',
+      'website par kitne views aaye', 'task kitne baki hain',
+      'unread message kitne hain'];
+    for (const role of ['owner', 'manager'].concat(nonFinance, ['bogus'])) {
+      const allowed = Core.modulesForRole(role);
+      for (const q of questions) {
+        const r = Core.copilotAnswer(st, q, role);
+        for (const e of r.evidence) {
+          assert.ok(allowed.includes(e.module),
+            role + ' / "' + q + '" evidence leaked module ' + e.module);
+        }
+        if (!allowed.includes('finance')) {
+          assert.ok(!r.answer.includes('₹'),
+            role + ' / "' + q + '" leaked money: ' + r.answer);
+        }
+      }
+    }
+  });
+
+  check('lane2 notifications: derived, role-filtered, per-user read state', () => {
+    const st = Core.seedState(products);
+    const nc = Core.notificationCentre(st, { roleKey: 'owner', userName: 'Owner' });
+    assert.ok(nc.totalCount > 0 && nc.unreadCount === nc.items.length);
+    assert.ok(nc.items.every(n => n.id && n.module && n.refId && n.title));
+    assert.ok(nc.items.some(n => n.kind === 'order_new'));
+    // Warehouse cannot see finance notifications or PII-based guard items.
+    const wh = Core.notificationCentre(st, { roleKey: 'warehouse', userName: 'W' });
+    assert.ok(!wh.items.some(n => n.module === 'finance'));
+    assert.ok(!wh.items.some(n => n.kind === 'order_guard'));
+    const first = nc.items[0].id;
+    assert.ok(Core.markNotificationsRead(st, 'Owner', [first]).ok);
+    const nc2 = Core.notificationCentre(st, { roleKey: 'owner', userName: 'Owner' });
+    eq(nc2.items.find(n => n.id === first).read, true);
+    eq(nc2.unreadCount, nc.unreadCount - 1);
+    // Another user's read state is independent.
+    const other = Core.notificationCentre(st, { roleKey: 'owner', userName: 'Someone Else' });
+    eq(other.items.find(n => n.id === first).read, false);
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+  });
+
+  check('lane2 owner digest: owner-only, computed amounts, evidence refs', () => {
+    const st = Core.seedState(products);
+    eq(Core.ownerExceptionDigest(st, 'manager'), null);
+    eq(Core.ownerExceptionDigest(st, 'staff'), null);
+    const d = Core.ownerExceptionDigest(st, 'owner');
+    assert.ok(d.sections.length > 0);
+    const cod = d.sections.find(s => s.key === 'cod_pending');
+    const expectCod = Core.codPendingRows(st).reduce((n, r) => n + r.amount, 0);
+    if (expectCod > 0) { assert.ok(cod); eq(cod.amount, expectCod); }
+    for (const s of d.sections) {
+      assert.ok(s.count > 0 && s.evidence.length >= 1 && s.evidence.length <= 5);
+      assert.ok(s.evidence.every(e => e.module && e.refId));
+    }
+  });
+
+  check('lane2 order guard: address/PIN/phone/duplicate/RTO flags deterministic', () => {
+    const st = Core.seedState(products);
+    const pick = stockedSize(st, 5);
+    const cust = st.customers[0];
+    const mk = () => Core.createOrder(st, { customerId: cust.id,
+      items: [{ productId: pick.product.id, size: pick.size, qty: 1 }],
+      paymentMethod: 'COD', channel: 'Website' }).order;
+    const o1 = mk();
+    let g = Core.orderGuard(st, o1);
+    assert.ok(g.flags.some(f => f.code === 'address_missing' && f.severity === 'high'));
+    assert.ok(g.flags.some(f => f.code === 'cod_unverified'));
+    eq(g.level, 'high');
+    const o2 = mk();
+    g = Core.orderGuard(st, o2);
+    assert.ok(g.flags.some(f => f.code === 'possible_duplicate_order' &&
+      f.evidence.includes(o1.id)), JSON.stringify(g.flags));
+    // Complete address + verified COD clears address/COD flags.
+    o1.deliveryAddress = '12 Rose Lane, Malviya Nagar'; o1.deliveryCity = 'Jaipur';
+    o1.deliveryPin = '302017'; o1.codVerified = true;
+    g = Core.orderGuard(st, o1);
+    assert.ok(!g.flags.some(f => /^address_|^pin_|^city_|cod_unverified/.test(f.code)));
+    o1.deliveryPin = '30201';
+    assert.ok(Core.orderGuard(st, o1).flags.some(f => f.code === 'pin_invalid'));
+    // Prior RTO for the customer flags the next open order.
+    const other = st.orders.find(o => o.customerId === cust.id && o.id !== o1.id && o.id !== o2.id);
+    st.shipments.push({ id: 'SHIP-TEST-RTO', orderId: other.id, status: 'rto-received', demo: true });
+    assert.ok(Core.orderGuard(st, o1).flags.some(f => f.code === 'prior_rto'));
+    eq(Core.orderGuard(st, 'VN-NOPE').level, 'unknown');
+  });
+
+  check('lane2 festival mode: honest states, validation, no invented capacity', () => {
+    const st = Core.seedState(products);
+    eq(Core.festivalStatus(st).state, 'off');
+    assert.ok(!Core.updateFestival(st, { enabled: true, name: '' }).ok);
+    assert.ok(!Core.updateFestival(st, { enabled: true, name: 'Diwali',
+      startsDate: '2026-12-10', cutoffDate: '2026-12-01' }).ok);
+    assert.ok(!Core.updateFestival(st, { enabled: true, name: 'Diwali', capacityOrders: 0 }).ok);
+    const r = Core.updateFestival(st, { enabled: true, name: 'Diwali',
+      startsDate: '2026-12-01', cutoffDate: '2026-12-20', capacityOrders: null });
+    assert.ok(r.ok, r.error);
+    eq(r.status.state, 'open');
+    assert.ok(/capacity not set/.test(r.status.banner));
+    assert.ok(/not published to the storefront/.test(r.status.banner));
+    const inWindow = st.orders.filter(o => o.status !== 'cancelled' &&
+      o.createdAt >= '2026-12-01' && o.createdAt <= '2026-12-20').length;
+    eq(r.status.ordersInWindow, inWindow);
+    assert.ok(Core.updateFestival(st, { enabled: true, name: 'Diwali',
+      startsDate: '2026-12-01', cutoffDate: '2026-12-20', capacityOrders: inWindow }).ok);
+    eq(Core.festivalStatus(st).state, 'capacity-reached');
+    assert.ok(Core.updateFestival(st, { enabled: true, name: 'Diwali',
+      startsDate: '2026-11-01', cutoffDate: '2026-12-01', capacityOrders: null }).ok);
+    eq(Core.festivalStatus(st).state, 'cutoff-passed');
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+  });
+
+  check('lane2 saved views: persisted filters, ownership on delete', () => {
+    const st = Core.seedState(products);
+    assert.ok(!Core.saveSavedView(st, { name: 'X', module: 'finance',
+      filters: {}, createdBy: 'Staff One' }).ok);
+    const r = Core.saveSavedView(st, { name: 'New COD queue', module: 'orders',
+      filters: { orderFilter: 'new', evil: 'drop-me' }, createdBy: 'Staff One' });
+    assert.ok(r.ok, r.error);
+    eq(r.view.filters.orderFilter, 'new');
+    assert.ok(!('evil' in r.view.filters));
+    eq(Core.listSavedViews(st, 'orders').length, 1);
+    assert.ok(!Core.deleteSavedView(st, r.view.id, 'Other Staff', 'staff').ok);
+    assert.ok(Core.deleteSavedView(st, r.view.id, 'Staff One', 'staff').ok);
+    eq(Core.listSavedViews(st, 'orders').length, 0);
+    assert.ok(Core.validateState(st).ok);
+  });
+
+  check('lane2 copilot drafts: proposal only, owner decides, never executes', () => {
+    const st = Core.seedState(products);
+    const ordersBefore = JSON.stringify(st.orders);
+    const gen = Core.generateCopilotDrafts(st, { createdBy: 'Manager' });
+    assert.ok(gen.ok && gen.createdCount > 0);
+    eq(JSON.stringify(st.orders), ordersBefore);
+    const again = Core.generateCopilotDrafts(st, { createdBy: 'Manager' });
+    eq(again.createdCount, 0, 'open drafts must dedupe by sourceKey');
+    const draft = st.settings.copilotDrafts[0];
+    assert.ok(!Core.decideCopilotDraft(st, draft.id, 'approved', 'Manager', 'manager').ok);
+    assert.ok(!Core.decideCopilotDraft(st, draft.id, 'approved', 'Staff', 'staff').ok);
+    const decided = Core.decideCopilotDraft(st, draft.id, 'approved', 'Owner', 'owner');
+    assert.ok(decided.ok && decided.executed === false);
+    eq(decided.draft.status, 'approved');
+    eq(JSON.stringify(st.orders), ordersBefore, 'approval must not change orders');
+    assert.ok(st.audit.some(a => a.action === 'copilot_draft_approved' && a.ref === draft.id));
+    assert.ok(!Core.decideCopilotDraft(st, draft.id, 'rejected', 'Owner', 'owner').ok);
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+  });
+
+  check('lane2 settings diff gate: low roles own views/reads/drafts only', () => {
+    const st = Core.seedState(products);
+    const base = JSON.parse(JSON.stringify(st.settings));
+    const clone = () => JSON.parse(JSON.stringify(base));
+    // Staff saves own view + own reads + appends own draft: allowed.
+    let inc = clone();
+    inc.savedViews.push({ id: 'VIEW-1', name: 'Mine', module: 'orders',
+      filters: { orderFilter: 'new' }, createdBy: 'Staff One', createdAt: st.today });
+    inc.notificationReads['Staff One'] = { 'order_new:VN-1': st.today };
+    inc.copilotDrafts.push({ id: 'DRAFT-1', sourceKey: 'x:1', title: 'T', body: 'B',
+      evidence: [], status: 'draft', createdBy: 'Staff One', createdAt: st.today,
+      decidedBy: null, decidedAt: null });
+    eq(Core.authorizeSettingsDiff(base, inc, 'staff', 'Staff One'), null);
+    // Staff touches festival / store settings: denied.
+    inc = clone(); inc.festival = { enabled: true, name: 'Diwali' };
+    assert.ok(Core.authorizeSettingsDiff(base, inc, 'staff', 'Staff One'));
+    inc = clone(); inc.whatsapp = '+91-0000000000';
+    assert.ok(Core.authorizeSettingsDiff(base, inc, 'warehouse', 'W One'));
+    // Staff approves a draft or deletes another user's view: denied.
+    const withDraft = clone();
+    withDraft.copilotDrafts.push({ id: 'DRAFT-1', sourceKey: 'x:1', title: 'T', body: 'B',
+      evidence: [], status: 'draft', createdBy: 'Staff One', createdAt: st.today,
+      decidedBy: null, decidedAt: null });
+    withDraft.savedViews.push({ id: 'VIEW-9', name: 'Theirs', module: 'orders',
+      filters: {}, createdBy: 'Other', createdAt: st.today });
+    inc = JSON.parse(JSON.stringify(withDraft));
+    inc.copilotDrafts[0].status = 'approved'; inc.copilotDrafts[0].decidedBy = 'Staff One';
+    assert.ok(Core.authorizeSettingsDiff(withDraft, inc, 'staff', 'Staff One'));
+    assert.ok(Core.authorizeSettingsDiff(withDraft, inc, 'manager', 'Manager'));
+    inc = JSON.parse(JSON.stringify(withDraft)); inc.savedViews = [];
+    assert.ok(Core.authorizeSettingsDiff(withDraft, inc, 'staff', 'Staff One'));
+    // Manager may run festival but not decide drafts; owner may do all.
+    inc = clone(); inc.festival = { enabled: true, name: 'Diwali' };
+    eq(Core.authorizeSettingsDiff(base, inc, 'manager', 'Manager'), null);
+    inc = JSON.parse(JSON.stringify(withDraft));
+    inc.copilotDrafts[0].status = 'approved';
+    eq(Core.authorizeSettingsDiff(withDraft, inc, 'owner', 'Owner'), null);
+    // Invalid settings extras fail validation.
+    const bad = Core.seedState(products);
+    bad.settings.copilotDrafts.push({ id: 'DRAFT-BAD', title: 'T', status: 'executed' });
+    assert.ok(!Core.validateState(bad).ok);
+  });
+
+  check('lane1 COD desk: risk evidence, attempts, manager gate, address fix, metrics', () => {
+    const st = Core.seedState(products);
+    const queue = Core.codDeskQueue(st);
+    assert.ok(queue.length >= 1, 'seed has COD to confirm');
+    assert.ok(queue.every(r => r.risk && Array.isArray(r.risk.reasons)));
+    for (let i = 1; i < queue.length; i++) {
+      assert.ok(queue[i - 1].risk.score >= queue[i].risk.score, 'queue sorted by risk');
+    }
+    const row = queue[0];
+    const order = row.order;
+    // Incomplete address is evidenced, never silently scored.
+    assert.ok(row.risk.reasons.some(r => r.code === 'incomplete-address') ||
+      (order.deliveryAddress && order.deliveryPin), 'address evidence shown');
+    eq(Core.logCodAttempt(st, order.id, { channel: 'call', outcome: 'whenever' }).ok, false);
+    const miss = Core.logCodAttempt(st, order.id,
+      { channel: 'call', outcome: 'no-answer', actorRole: 'sales' });
+    assert.ok(miss.ok, miss.error);
+    eq(order.codVerified, false);
+    eq(order.confirmation.attempts.length, 1);
+    eq(order.confirmation.status, 'retry');
+    const fix = Core.logCodAttempt(st, order.id, { channel: 'whatsapp',
+      outcome: 'address-fixed', actorRole: 'sales',
+      addressFix: { address: '12 Rose Lane, Malviya Nagar', city: 'Jaipur', pin: '302017' } });
+    assert.ok(fix.ok, fix.error);
+    eq(order.deliveryPin, '302017'); eq(order.codVerified, false);
+    eq(Core.logCodAttempt(st, order.id, { channel: 'call', outcome: 'address-fixed',
+      addressFix: { address: 'x', city: '', pin: '123' } }).ok, false);
+    // High risk (>=3) cannot be confirmed by sales; manager can.
+    st.settings.codHighValueThreshold = 1;
+    order.customerPhone = '1111111111'; // patterned-phone signal (fixture)
+    const risk = Core.codRisk(st, order);
+    assert.ok(risk.score >= 3 && risk.managerConfirmRequired, 'risk ' + risk.score);
+    const denied = Core.logCodAttempt(st, order.id,
+      { channel: 'call', outcome: 'confirmed', actorRole: 'sales' });
+    eq(denied.ok, false); eq(order.codVerified, false);
+    const confirmed = Core.logCodAttempt(st, order.id,
+      { channel: 'call', outcome: 'confirmed', actorRole: 'manager' });
+    assert.ok(confirmed.ok, confirmed.error);
+    eq(order.codVerified, true);
+    eq(order.confirmation.status, 'confirmed');
+    eq(Core.logCodAttempt(st, order.id,
+      { channel: 'call', outcome: 'confirmed', actorRole: 'manager' }).ok, false);
+    const metrics = Core.codConfirmationMetrics(st);
+    assert.ok(metrics.attempts >= 3 && metrics.confirmed >= 1);
+    assert.ok(metrics.definition.includes('legacy'));
+    // Customer-cancel at confirmation releases the reservation.
+    const other = Core.codDeskQueue(st)[0];
+    if (other) {
+      const before = Core.balances(st, other.order.items[0].productId,
+        other.order.items[0].size).available;
+      const cancelled = Core.logCodAttempt(st, other.order.id,
+        { channel: 'call', outcome: 'cancelled-by-customer', actorRole: 'sales' });
+      assert.ok(cancelled.ok, cancelled.error);
+      eq(other.order.status, 'cancelled');
+      assert.ok(Core.balances(st, other.order.items[0].productId,
+        other.order.items[0].size).available > before, 'stock released');
+    }
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+  });
+
+  check('lane1 bulk confirm/pack per-row results, pick list, packing slips', () => {
+    const st = Core.seedState(products);
+    const news = st.orders.filter(o => o.status === 'new');
+    assert.ok(news.length >= 2);
+    const ids = news.map(o => o.id).concat([news[0].id, 'VN-MISSING']);
+    const bulk = Core.bulkOrderAction(st, ids, 'confirm');
+    assert.ok(bulk.ok);
+    eq(bulk.results.length, ids.length);
+    assert.ok(bulk.results.some(r => !r.ok && /Duplicate/.test(r.error)));
+    assert.ok(bulk.results.some(r => !r.ok && /not found/i.test(r.error)));
+    assert.ok(bulk.done >= 1 && bulk.blocked >= 2, 'partial success is explicit');
+    eq(Core.bulkOrderAction(st, [], 'confirm').ok, false);
+    eq(Core.bulkOrderAction(st, ids, 'ship').ok, false);
+    const confirmed = st.orders.filter(o => o.status === 'confirmed');
+    const pick = Core.pickList(st, confirmed.map(o => o.id).concat(['VN-MISSING']));
+    eq(pick.skipped.length, 1);
+    eq(pick.totalUnits, pick.rows.reduce((n, r) => n + r.qty, 0));
+    assert.ok(pick.rows.every(r => r.orderIds.length >= 1));
+    const packed = Core.bulkOrderAction(st, confirmed.map(o => o.id), 'pack');
+    assert.ok(packed.done >= 1);
+    const slips = Core.packingSlips(st, confirmed.map(o => o.id));
+    assert.ok(slips.every(s => s.ok && s.items.length >= 1));
+    const codSlip = slips.find(s => s.paymentMethod === 'COD');
+    if (codSlip) assert.ok(codSlip.codDue >= 0);
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+  });
+
+  check('lane1 NDR queue: playbook, contact log, address fix, reattempt cap', () => {
+    const st = Core.seedState(products);
+    const queue = Core.ndrQueue(st);
+    assert.ok(queue.length >= 1, 'seed NDR present');
+    const row = queue[0];
+    assert.ok(row.playbook.length >= 1, 'reason playbook shown');
+    eq(row.deadlineDate, null, 'no invented deadline without owner window');
+    st.settings.ndrWindowDays = 3;
+    assert.ok(Core.ndrQueue(st)[0].deadlineDate, 'deadline from owner window');
+    const logged = Core.logNdrContact(st, row.shipment.id, { channel: 'call',
+      outcome: 'address-corrected', reattempt: true,
+      addressFix: { address: '44 Lake Road, Vaishali Nagar', city: 'Jaipur', pin: '302021' } });
+    assert.ok(logged.ok, logged.error);
+    eq(row.order.deliveryPin, '302021');
+    eq(row.shipment.status, 'out-for-delivery');
+    eq(row.shipment.ndrLog.length, 1);
+    // Cap preserved: a 3-attempt NDR cannot reattempt; log rolls back.
+    const sh2 = st.shipments.find(s => s.status === 'in-transit' || s.status === 'out-for-delivery');
+    if (sh2) {
+      sh2.status = 'ndr'; sh2.ndrReason = 'refused'; sh2.ndrAttempts = 3; sh2.ndrLog = [];
+      const denied = Core.logNdrContact(st, sh2.id,
+        { channel: 'call', outcome: 'customer-agreed-reattempt', reattempt: true });
+      eq(denied.ok, false); eq(sh2.ndrLog.length, 0); eq(sh2.status, 'ndr');
+    }
+  });
+
+  check('lane1 day-close: computed checklist, variance reason, handover, duplicate block', () => {
+    const st = Core.seedState(products);
+    const summary = Core.dayCloseSummary(st);
+    eq(summary.date, st.today);
+    assert.ok(Array.isArray(summary.unconfirmedCod));
+    eq(Core.closeDay(st, { countedCash: summary.codCollectedToday + 100,
+      handoverNote: 'Cash short, checking courier.' }).ok, false,
+      'variance without reason blocked');
+    eq(Core.closeDay(st, { countedCash: summary.codCollectedToday }).ok, false,
+      'handover note required');
+    const closed = Core.closeDay(st, { countedCash: summary.codCollectedToday + 100,
+      varianceReason: 'Courier paid Rs 100 extra, receipt kept.',
+      handoverNote: 'Call unconfirmed COD first tomorrow.' });
+    assert.ok(closed.ok, closed.error);
+    eq(closed.dayClose.variance, 100);
+    eq(Core.latestHandover(st).id, closed.dayClose.id);
+    eq(Core.closeDay(st, { countedCash: 0, handoverNote: 'again' }).ok, false);
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+    const purged = Core.purgeDemo(st);
+    assert.ok(Array.isArray(purged.dayCloses), 'purge keeps dayCloses shape');
+  });
+
+  check('lane1 returns QC gate + exchange hold reserve/convert/release/expire', () => {
+    const st = Core.seedState(products);
+    // A) createReturn with exchange hold (COD collected, in window).
+    let delivered = null, product = null, otherSize = null;
+    for (const o of st.orders) {
+      if (o.status !== 'delivered' || o.paymentStatus !== 'collected') continue;
+      const ageDays = (Date.parse(st.today) - Date.parse(o.deliveredAt)) / 86400000;
+      if (!(ageDays >= 0 && ageDays <= 7)) continue;
+      if (st.returns.some(r => r.orderId === o.id &&
+        ['pending_inspection', 'approved'].includes(r.status))) continue;
+      const it = o.items[0];
+      const prod = st.products.find(x => x.id === it.productId);
+      const sz = prod.sizes.map(x => x.size)
+        .find(z => String(z) !== String(it.size) &&
+          Core.balances(st, prod.id, z).available >= 1 &&
+          Core.balances(st, prod.id, z).available <= 1000);
+      if (sz) { delivered = o; product = prod; otherSize = sz; break; }
+    }
+    assert.ok(delivered, 'delivered COD-collected order with exchange size in stock');
+    const availBefore = Core.balances(st, product.id, otherSize).available;
+    const created = Core.createReturn(st, delivered.id,
+      { reasonCode: 'size-fit', exchange: { size: otherSize } });
+    assert.ok(created.ok, created.error);
+    const retA = created.returnRecord;
+    eq(retA.reasonCode, 'size-fit');
+    eq(retA.exchangeHold.status, 'held');
+    eq(Core.balances(st, product.id, otherSize).available, availBefore - 1,
+      'hold reserves the size');
+    eq(Core.holdExchangeSize(st, retA.id, { size: otherSize }).ok, false, 'one active hold');
+    const released = Core.releaseExchangeHold(st, retA.id, 'customer kept original');
+    assert.ok(released.ok, released.error);
+    eq(Core.balances(st, product.id, otherSize).available, availBefore,
+      'release returns stock');
+    // B) QC gate + approve + convert on the seeded pending return.
+    const ret = st.returns.find(r => r.status === 'pending_inspection' && r.id !== retA.id);
+    assert.ok(ret, 'seeded pending return');
+    const prodB = st.products.find(x => x.id === ret.items[0].productId);
+    const sizeB = prodB.sizes.map(x => x.size)
+      .find(z => Core.balances(st, prodB.id, z).available >= 1 &&
+        Core.balances(st, prodB.id, z).available <= 1000);
+    assert.ok(sizeB);
+    assert.ok(Core.holdExchangeSize(st, ret.id, { size: sizeB }).ok);
+    const qc = Core.recordReturnQc(st, ret.id,
+      { qc: { tagsPresent: true, worn: true, photoNoteTaken: true, note: 'Worn once' } });
+    assert.ok(qc.ok, qc.error);
+    eq(Core.inspectReturn(st, ret.id, 'approve', 'restock').ok, false,
+      'worn QC cannot restock');
+    const approved = Core.inspectReturn(st, ret.id, 'approve', 'quarantine');
+    assert.ok(approved.ok, approved.error);
+    const converted = Core.convertExchangeHold(st, ret.id);
+    assert.ok(converted.ok, converted.error);
+    eq(converted.order.status, 'confirmed');
+    eq(converted.order.exchangeReturnId, ret.id);
+    eq(ret.exchangeHold.status, 'converted');
+    if (approved.credit && approved.credit.balance > 0) {
+      const redeem = Core.redeemCredit(st, approved.credit.id, converted.order.id,
+        Math.min(approved.credit.balance, converted.order.total));
+      assert.ok(redeem.ok, redeem.error);
+    }
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+    // C) Expiry returns stock.
+    const st2 = Core.seedState(products);
+    const pending = st2.returns.find(r => r.status === 'pending_inspection');
+    assert.ok(pending);
+    const p2 = st2.products.find(x => x.id === pending.items[0].productId);
+    const sz2 = p2.sizes.map(x => x.size)
+      .find(z => Core.balances(st2, p2.id, z).available >= 1);
+    const held = Core.holdExchangeSize(st2, pending.id, { size: sz2 });
+    assert.ok(held.ok, held.error);
+    pending.exchangeHold.expiresAt = '2026-12-01';
+    const expired = Core.expireExchangeHolds(st2);
+    assert.ok(expired.expired.includes(pending.id));
+    eq(pending.exchangeHold.status, 'expired');
+    assert.ok(Core.validateState(st2).ok, Core.validateState(st2).errors.join('; '));
+  });
+
+  /* ---------- Lane A: logic audit + chaos + integration contracts ---------- */
+  function laneAOrder(st, method, qty) {
+    const t = stockedSize(st, 5);
+    const r = Core.createOrder(st, { customerId: st.customers[0].id,
+      items: [{ productId: t.product.id, size: t.size, qty: qty || 1 }],
+      paymentMethod: method || 'COD' });
+    assert.ok(r.ok, r.error);
+    return { order: r.order, product: t.product, size: t.size };
+  }
+  function laneADrive(st, order, actions) {
+    for (const a of actions) {
+      const r = Core.transitionOrder(st, order.id, a);
+      assert.ok(r.ok, a + ': ' + r.error);
+    }
+  }
+
+  check('laneA order state-transition matrix: permitted + forbidden, no side effects on reject', () => {
+    // Build one order per (method,status) and try every action on a clone.
+    const setups = {
+      COD: { new: [], confirmed: ['confirm'], packed: ['confirm', 'pack'],
+        shipped: ['confirm', 'pack', 'verify_cod', 'ship'],
+        delivered: ['confirm', 'pack', 'verify_cod', 'ship', 'deliver'],
+        cancelled: ['cancel'] },
+      Prepaid: { new: ['capture_prepaid'], confirmed: ['capture_prepaid', 'confirm'],
+        packed: ['capture_prepaid', 'confirm', 'pack'],
+        shipped: ['capture_prepaid', 'confirm', 'pack', 'ship'],
+        delivered: ['capture_prepaid', 'confirm', 'pack', 'ship', 'deliver'],
+        cancelled: ['capture_prepaid', 'cancel'] }
+    };
+    const allowed = {
+      new: ['confirm', 'cancel'], confirmed: ['pack', 'cancel'],
+      packed: ['ship', 'cancel'], shipped: ['deliver'], delivered: [], cancelled: []
+    };
+    for (const method of ['COD', 'Prepaid']) {
+      for (const status of Object.keys(setups[method])) {
+        const base = Core.seedState(products);
+        const { order } = laneAOrder(base, method);
+        laneADrive(base, order, setups[method][status]);
+        if (method === 'COD' && status === 'packed') {
+          laneADrive(base, order, ['verify_cod']); // ship needs verified COD
+        }
+        eq(order.status, status, method + ' setup ' + status);
+        for (const action of ['confirm', 'pack', 'ship', 'deliver', 'cancel',
+          'collect_cod', 'verify_cod', 'capture_prepaid', 'bogus_action']) {
+          const st = JSON.parse(JSON.stringify(base));
+          const before = JSON.stringify(st);
+          const r = Core.transitionOrder(st, order.id, action);
+          const expectOk = allowed[status].includes(action) ||
+            (action === 'collect_cod' && method === 'COD' && status === 'delivered') ||
+            (action === 'verify_cod' && method === 'COD' &&
+              ['new', 'confirmed'].includes(status));
+          eq(r.ok, expectOk,
+            method + ' ' + status + ' --' + action + '--> ok=' + r.ok + ' ' + (r.error || ''));
+          if (!r.ok) eq(JSON.stringify(st), before,
+            method + ' ' + status + ' rejected ' + action + ' must not mutate state');
+        }
+      }
+    }
+    // Unpaid prepaid can never move towards dispatch; capture is once-only.
+    const st = Core.seedState(products);
+    const { order } = laneAOrder(st, 'Prepaid');
+    for (const a of ['confirm', 'pack', 'ship', 'deliver']) {
+      eq(Core.transitionOrder(st, order.id, a).ok, false, 'unpaid prepaid ' + a);
+    }
+    assert.ok(Core.transitionOrder(st, order.id, 'capture_prepaid').ok);
+    eq(Core.transitionOrder(st, order.id, 'capture_prepaid').ok, false, 'double capture');
+    eq(st.payments.filter(p => p.orderId === order.id && p.status === 'paid').length, 1);
+    // Unverified COD cannot ship or collect.
+    const st2 = Core.seedState(products);
+    const cod = laneAOrder(st2, 'COD').order;
+    laneADrive(st2, cod, ['confirm', 'pack']);
+    eq(Core.transitionOrder(st2, cod.id, 'ship').ok, false, 'unverified COD ship');
+  });
+
+  check('laneA chaos duplicates: double collect/cancel/refund/redeem/inspect are no-ops', () => {
+    const st = Core.seedState(products);
+    const { order } = laneAOrder(st, 'COD');
+    laneADrive(st, order, ['confirm', 'pack', 'verify_cod', 'ship', 'deliver']);
+    assert.ok(Core.transitionOrder(st, order.id, 'collect_cod').ok);
+    const cashAfterCollect = Core.financeSummary(st).cashCollected;
+    eq(Core.transitionOrder(st, order.id, 'collect_cod').ok, false, 'double collect');
+    eq(Core.financeSummary(st).cashCollected, cashAfterCollect, 'cash unchanged');
+    const ret = Core.createReturn(st, order.id).returnRecord;
+    const approved = Core.inspectReturn(st, ret.id, 'approve', 'restock');
+    assert.ok(approved.ok, approved.error);
+    eq(Core.inspectReturn(st, ret.id, 'approve', 'restock').ok, false, 'double inspect');
+    eq(st.credits.filter(c => c.returnId === ret.id).length, 1, 'one credit only');
+    // Double redeem beyond balance / same credit twice.
+    const target = laneAOrder(st, 'COD').order;
+    const bal = approved.credit.balance;
+    assert.ok(Core.redeemCredit(st, approved.credit.id, target.id,
+      Math.min(bal, target.total)).ok);
+    if (approved.credit.balance === 0) {
+      eq(Core.redeemCredit(st, approved.credit.id, target.id, 1).ok, false,
+        'redeem exhausted credit');
+    }
+    // Double cancel + double refund record.
+    const st2 = Core.seedState(products);
+    const pre = laneAOrder(st2, 'Prepaid').order;
+    laneADrive(st2, pre, ['capture_prepaid', 'cancel']);
+    eq(Core.transitionOrder(st2, pre.id, 'cancel').ok, false, 'double cancel');
+    const refundPay = st2.payments.find(p => p.orderId === pre.id && p.status === 'refund_pending');
+    assert.ok(refundPay);
+    const contributionBefore = Core.financeSummary(st2).contribution;
+    assert.ok(Core.recordRefund(st2, refundPay.id).ok);
+    eq(Core.recordRefund(st2, refundPay.id).ok, false, 'double refund');
+    eq(Core.financeSummary(st2).contribution, contributionBefore,
+      'refund payout is contribution-neutral');
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+    assert.ok(Core.validateState(st2).ok, Core.validateState(st2).errors.join('; '));
+  });
+
+  check('laneA failed transitions have zero side effects (QC/NDR/return-create)', () => {
+    const st = Core.seedState(products);
+    const { order } = laneAOrder(st, 'COD');
+    laneADrive(st, order, ['confirm', 'pack', 'verify_cod', 'ship', 'deliver', 'collect_cod']);
+    let before = JSON.stringify(st);
+    eq(Core.createReturn(st, order.id, { reasonCode: 'bogus' }).ok, false);
+    eq(JSON.stringify(st), before, 'bad reasonCode leaves no trace (incl. seq)');
+    const ret = Core.createReturn(st, order.id).returnRecord;
+    before = JSON.stringify(st);
+    eq(Core.inspectReturn(st, ret.id, 'approve', 'restock', { qc: { worn: true } }).ok, false);
+    eq(JSON.stringify(st), before, 'worn+restock reject must not record QC');
+    eq(Core.inspectReturn(st, ret.id, 'approve', 'burn', { qc: { tagsPresent: true } }).ok, false);
+    eq(JSON.stringify(st), before, 'bad disposition must not record QC');
+    eq(Core.recordReturnQc(st, ret.id, { qc: 'yes' }).ok, false, 'non-object QC fails cleanly');
+    eq(JSON.stringify(st), before);
+    // NDR: failed reattempt (cap reached) leaves address/log untouched.
+    const st2 = Core.seedState(products);
+    const o2 = laneAOrder(st2, 'COD').order;
+    laneADrive(st2, o2, ['confirm', 'pack', 'verify_cod', 'ship']);
+    const sh = st2.shipments.find(x => x.orderId === o2.id);
+    assert.ok(Core.transitionShipment(st2, sh.id, 'mark_ndr', { reason: 'wrong-address' }).ok);
+    sh.ndrAttempts = 3;
+    before = JSON.stringify(st2);
+    const ndrRes = Core.logNdrContact(st2, sh.id, { channel: 'call',
+      outcome: 'address-corrected', reattempt: true,
+      addressFix: { address: '999 New Street Road', city: 'Jaipur', pin: '302001' } });
+    eq(ndrRes.ok, false);
+    eq(JSON.stringify(st2), before, 'failed NDR reattempt must not mutate');
+    // RTO receive on a delivered/collected order is blocked.
+    const st3 = Core.seedState(products);
+    const o3 = laneAOrder(st3, 'COD').order;
+    laneADrive(st3, o3, ['confirm', 'pack', 'verify_cod', 'ship', 'deliver', 'collect_cod']);
+    const sh3 = st3.shipments.find(x => x.orderId === o3.id);
+    sh3.status = 'rto-initiated'; // tampered shipment state
+    const availBefore = Core.balances(st3, o3.items[0].productId, o3.items[0].size).available;
+    eq(Core.transitionShipment(st3, sh3.id, 'receive_rto').ok, false);
+    eq(Core.balances(st3, o3.items[0].productId, o3.items[0].size).available, availBefore,
+      'no restock of goods the customer kept');
+    eq(o3.paymentStatus, 'collected', 'collected cash not erased');
+  });
+
+  check('laneA legacy unreserved orders: no phantom release, reserve-before-dispatch', () => {
+    const st = Core.seedState(products);
+    const { order, product, size } = laneAOrder(st, 'COD');
+    laneADrive(st, order, ['confirm']);
+    st.ledger = st.ledger.filter(e => !(e.type === 'reservation' && e.ref === order.id));
+    order.stockReserved = false;
+    const avail0 = Core.balances(st, product.id, size).available;
+    assert.ok(Core.transitionOrder(st, order.id, 'cancel').ok);
+    eq(Core.balances(st, product.id, size).available, avail0, 'cancel mints no stock');
+    eq(Core.balances(st, product.id, size).reserved >= 0, true);
+    const st2 = Core.seedState(products);
+    const second = laneAOrder(st2, 'COD');
+    laneADrive(st2, second.order, ['confirm', 'pack', 'verify_cod']);
+    st2.ledger = st2.ledger.filter(e =>
+      !(e.type === 'reservation' && e.ref === second.order.id));
+    second.order.stockReserved = false;
+    assert.ok(Core.transitionOrder(st2, second.order.id, 'ship').ok);
+    const bal = Core.balances(st2, second.product.id, second.size);
+    assert.ok(bal.reserved >= 0 && bal.available >= 0,
+      'dispatch never drives reserved negative: ' + JSON.stringify(bal));
+  });
+
+  check('laneA validateState: status/payment matrix, aggregates, fabricated credit, torn records', () => {
+    function rejects(label, mutate) {
+      const st = Core.seedState(products);
+      mutate(st);
+      const v = Core.validateState(st);
+      eq(v.ok, false, label + ' must be rejected');
+    }
+    rejects('COD refund_pending', st => {
+      st.orders.find(o => o.paymentMethod === 'COD' && o.status === 'shipped')
+        .paymentStatus = 'refund_pending';
+    });
+    rejects('cancelled prepaid still paid', st => {
+      const o = st.orders.find(x => x.status === 'cancelled' && x.paymentMethod === 'Prepaid');
+      o.paymentStatus = 'paid';
+      st.payments = st.payments.filter(p => p.status !== 'refund_pending');
+    });
+    rejects('shipped prepaid unpaid', st => {
+      const o = st.orders.find(x => x.paymentMethod === 'Prepaid' && x.status === 'shipped');
+      o.paymentStatus = 'pending';
+      st.payments = st.payments.filter(p => p.orderId !== o.id);
+    });
+    rejects('two full payments double-count cash', st => {
+      const o = st.orders.find(x => x.paymentMethod === 'Prepaid' && x.status === 'delivered');
+      const p = st.payments.find(x => x.orderId === o.id);
+      st.payments.push({ ...p, id: 'PAY-' + (++st.seq.payment) });
+    });
+    rejects('collected with no payment record', st => {
+      const o = st.orders.find(x => x.paymentMethod === 'COD' && x.paymentStatus === 'collected');
+      o.codCollectedAmount = o.total;
+      st.payments = st.payments.filter(p => p.orderId !== o.id);
+    });
+    rejects('refund exceeds cash paid', st => {
+      const p = st.payments.find(x => x.status === 'refund_pending');
+      const paid = st.payments.find(x => x.orderId === p.orderId && x.status === 'paid');
+      paid.amount = 1;
+    });
+    rejects('fabricated free-standing store credit', st => {
+      st.credits.push({ id: 'CR-' + (++st.seq.credit), amount: 999999, balance: 999999,
+        redeemedAmount: 0, redemptions: [], expiresAt: null,
+        customerId: st.customers[0].id, returnId: null, status: 'issued', at: st.today });
+    });
+    rejects('credit redemptions do not reconcile', st => {
+      const c = st.credits[0];
+      c.balance = c.amount - 100; c.redeemedAmount = 100;
+      c.redemptions = [{ orderId: st.orders[0].id, amount: 5, at: st.today }];
+    });
+    rejects('ndrAttempts beyond cap', st => { st.shipments[0].ndrAttempts = 99; });
+    // Torn records: clean rejection, never a throw.
+    for (const coll of ['orders', 'products', 'payments', 'credits', 'ledger']) {
+      const st = Core.seedState(products);
+      st[coll].push(null);
+      eq(Core.validateState(st).ok, false, 'null ' + coll + ' record rejected');
+    }
+    assert.ok(Core.validateState(Core.seedState(products)).ok, 'seed still valid');
+  });
+
+  check('laneA bulk/pick/day-close duplicate + date guards', () => {
+    const st = Core.seedState(products);
+    const { order } = laneAOrder(st, 'COD', 2);
+    laneADrive(st, order, ['confirm']);
+    eq(Core.pickList(st, [order.id, order.id]).totalUnits, 2, 'pick list dedupes');
+    eq(Core.packingSlips(st, [order.id, order.id]).length, 1, 'slips dedupe');
+    const staff = st.staff.find(m => m.status === 'active');
+    const auditBefore = st.audit.length;
+    const bulk = Core.bulkAssignWork(st, 'order', [order.id, order.id], staff.name);
+    eq(bulk.done, 1); eq(bulk.blocked, 1);
+    eq(st.audit.length - auditBefore, 1, 'one assignment audit only');
+    eq(Core.closeDay(st, { date: '2027-01-01', countedCash: 0,
+      varianceReason: 'x', handoverNote: 'h' }).ok, false, 'future day-close rejected');
+    eq(Core.closeDay(st, { date: 'garbage', countedCash: 0,
+      varianceReason: 'x', handoverNote: 'h' }).ok, false, 'garbage date rejected');
+    eq((st.dayCloses || []).length, 0, 'no day closed by rejected calls');
+  });
+
+  check('laneA finance invariants under adversarial sequence', () => {
+    const st = Core.seedState(products);
+    const f0 = Core.financeSummary(st);
+    eq(f0.profit, null); eq(f0.complete, false);
+    assert.ok(f0.cashRetained <= f0.cashCollected);
+    eq(f0.codPendingCourier, f0.codInTransit + f0.codDeliveredUncollected);
+    // Shortfall COD + return: credit capped at cash actually paid.
+    const { order } = laneAOrder(st, 'COD');
+    laneADrive(st, order, ['confirm', 'pack', 'verify_cod', 'ship', 'deliver']);
+    const due = order.total;
+    assert.ok(Core.transitionOrder(st, order.id, 'collect_cod',
+      { amountCollected: due - 100, shortfallReason: 'customer paid less' }).ok);
+    const ret = Core.createReturn(st, order.id).returnRecord;
+    eq(ret.creditAmount, due - 100, 'credit capped at cash paid, shortfall excluded');
+    const contributionBefore = Core.financeSummary(st).contribution;
+    const approved = Core.inspectReturn(st, ret.id, 'approve', 'restock');
+    assert.ok(approved.ok, approved.error);
+    assert.ok(Core.financeSummary(st).contribution <= contributionBefore,
+      'issuing credit never raises contribution');
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+  });
+
+  check('laneA integration contracts: signature, normalize, duplicate/out-of-order, retry', () => {
+    const crypto = require('crypto');
+    // SHA-256 known vectors + HMAC against Node crypto (simulated payload).
+    eq(Core.integrationSha256Hex('abc'),
+      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+    eq(Core.integrationSha256Hex(''),
+      'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+    const body = JSON.stringify({ eventId: 'evt-1', type: 'payment.captured',
+      orderId: 'VN-1', amount: 995 });
+    const sig = crypto.createHmac('sha256', 'simulated-secret').update(body).digest('hex');
+    eq(Core.verifyWebhookSignature('simulated-secret', body, 'sha256=' + sig), true);
+    eq(Core.verifyWebhookSignature('simulated-secret', body.replace('995', '1'), sig), false,
+      'tampered body fails');
+    eq(Core.verifyWebhookSignature('wrong-secret', body, sig), false);
+    eq(Core.verifyWebhookSignature('', body, sig), false, 'no secret, no trust');
+    eq(Core.verifyWebhookSignature('simulated-secret', body, 'not-hex'), false);
+    // Honest statuses: nothing is connected by this layer.
+    for (const name of ['payment', 'whatsapp', 'courier']) {
+      eq(Core.integrationContract(name).status, 'not_connected', name);
+    }
+    eq(Core.integrationContract('turnstile').status, 'connect_ready');
+    eq(Core.integrationContract('nope'), null);
+    // Normalize: valid + adversarial payloads.
+    const okEvent = Core.normalizeIntegrationEvent('payment', JSON.parse(body));
+    assert.ok(okEvent.ok); eq(okEvent.event.status, 'not_connected');
+    eq(Core.normalizeIntegrationEvent('payment',
+      { type: 'payment.captured', orderId: 'VN-1', amount: 1 }).ok, false, 'event id required');
+    eq(Core.normalizeIntegrationEvent('payment',
+      { eventId: 'e', type: 'payment.captured', orderId: 'VN-1', amount: -5 }).ok, false);
+    eq(Core.normalizeIntegrationEvent('payment',
+      { eventId: 'e', type: 'payment.captured', orderId: 'VN-1', amount: 10.5 }).ok, false);
+    eq(Core.normalizeIntegrationEvent('courier',
+      { eventId: 'e', type: 'shipment.teleported', orderId: 'VN-1' }).ok, false);
+    eq(Core.normalizeIntegrationEvent('turnstile',
+      { eventId: 'e', type: 'x' }).ok, false, 'turnstile has no webhook');
+    // Decisions: duplicate, stale, out-of-order, amount mismatch.
+    const unpaid = { status: 'new', paymentMethod: 'Prepaid', paymentStatus: 'pending',
+      total: 995, creditApplied: 0 };
+    eq(Core.decideIntegrationEvent(okEvent.event, { order: unpaid }).action, 'apply');
+    eq(Core.decideIntegrationEvent(okEvent.event,
+      { order: unpaid, seenEventIds: ['evt-1'] }).action, 'ignore-duplicate');
+    eq(Core.decideIntegrationEvent(okEvent.event,
+      { order: { ...unpaid, paymentStatus: 'paid' } }).action, 'ignore-stale');
+    const mismatch = Core.normalizeIntegrationEvent('payment',
+      { eventId: 'evt-2', type: 'payment.captured', orderId: 'VN-1', amount: 1 }).event;
+    eq(Core.decideIntegrationEvent(mismatch, { order: unpaid }).action, 'reject',
+      'amount mismatch rejected, never adjusted');
+    const failed = Core.normalizeIntegrationEvent('payment',
+      { eventId: 'evt-3', type: 'payment.failed', orderId: 'VN-1' }).event;
+    eq(Core.decideIntegrationEvent(failed,
+      { order: { ...unpaid, paymentStatus: 'paid' } }).action, 'ignore-stale',
+      'failed-after-paid is stale');
+    const delivered = Core.normalizeIntegrationEvent('courier',
+      { eventId: 'evt-4', type: 'shipment.delivered', orderId: 'VN-1' }).event;
+    eq(Core.decideIntegrationEvent(delivered,
+      { order: { status: 'packed', paymentMethod: 'COD', paymentStatus: 'pending_cod' } }).action,
+      'reject', 'delivered-before-dispatched rejected');
+    eq(Core.decideIntegrationEvent(delivered,
+      { order: { status: 'shipped', paymentMethod: 'COD', paymentStatus: 'pending_cod' } }).action,
+      'apply');
+    const read = Core.normalizeIntegrationEvent('whatsapp',
+      { eventId: 'evt-5', type: 'message.read', messageId: 'm1' }).event;
+    eq(Core.decideIntegrationEvent(read, { messageStatus: 'sent' }).action, 'apply');
+    const sent = Core.normalizeIntegrationEvent('whatsapp',
+      { eventId: 'evt-6', type: 'message.sent', messageId: 'm1' }).event;
+    eq(Core.decideIntegrationEvent(sent, { messageStatus: 'read' }).action, 'ignore-stale',
+      'status never moves backwards');
+    // Retry: capped exponential, deterministic, dead-letter after cap.
+    const d1 = Core.integrationRetryDelayMs(1, 'evt-1');
+    const d2 = Core.integrationRetryDelayMs(2, 'evt-1');
+    assert.ok(d1 >= 30000 && d2 > d1 && d2 <= 61020, 'backoff grows: ' + d1 + ',' + d2);
+    eq(Core.integrationRetryDelayMs(1, 'evt-1'), d1, 'deterministic jitter');
+    assert.ok(Core.integrationRetryDelayMs(8, 'evt-1') <= 3601020, 'capped at 1h');
+    eq(Core.integrationRetryDelayMs(9, 'evt-1'), null, 'dead-letter after 8 attempts');
+    eq(Core.integrationRetryDelayMs(0, 'evt-1'), null);
   });
 
   console.log('\nAll ' + passed + ' checks passed.');

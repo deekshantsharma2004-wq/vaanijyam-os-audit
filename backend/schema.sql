@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS site_pages (id TEXT PRIMARY KEY, demo INTEGER DEFAULT
 CREATE TABLE IF NOT EXISTS site_banners (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, status TEXT, data TEXT NOT NULL, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, data TEXT NOT NULL, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS backup_log (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, data TEXT NOT NULL, updated_at TEXT);
+CREATE TABLE IF NOT EXISTS day_closes (id TEXT PRIMARY KEY, demo INTEGER DEFAULT 0, date TEXT, status TEXT, data TEXT NOT NULL, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_customer ON orders(customer_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_product ON stock_ledger(product_id, size);
@@ -53,3 +54,12 @@ CREATE TABLE IF NOT EXISTS rate_limits (id INTEGER PRIMARY KEY AUTOINCREMENT, ki
 CREATE INDEX IF NOT EXISTS idx_login_attempts_at_ip ON login_attempts(at, ip);
 CREATE INDEX IF NOT EXISTS idx_login_attempts_email_at ON login_attempts(email, at);
 CREATE INDEX IF NOT EXISTS idx_rate_limits_kind_ip_at ON rate_limits(kind, ip, at);
+-- Retention sweep deletes by age only (scheduled cleanupRetention, 7d).
+CREATE INDEX IF NOT EXISTS idx_rate_limits_at ON rate_limits(at);
+
+CREATE TABLE IF NOT EXISTS cas_guard (x INTEGER CHECK(x=1));
+CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, created_by TEXT, state_version INTEGER, bytes INTEGER, sha256 TEXT, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_snapshots_created ON snapshots(created_at);
+CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);
+CREATE INDEX IF NOT EXISTS idx_orders_status_channel ON orders(status, channel);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
