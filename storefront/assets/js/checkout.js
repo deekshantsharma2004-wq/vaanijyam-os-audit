@@ -83,18 +83,23 @@
   }
 
   /* Idempotency: one key per checkout attempt. The same key is reused
-     when retrying the same cart (even after a reload, via
-     sessionStorage), so a lost response can never create a duplicate
-     order. A changed cart gets a fresh key, and the key is cleared
-     after a successful order. */
+     when retrying the same cart AND same delivery details (even after
+     a reload, via sessionStorage), so a lost response can never create
+     a duplicate order. A changed cart or corrected name/address/city/
+     PIN/phone gets a fresh key (B9 — a corrected retry must not hit a
+     permanent 409), and the key is cleared after a successful order
+     or a server 409 saying the key was used with different details. */
   var IDEM_KEY = "vaanijyam_checkout_idem";
-  function cartFingerprint(cart) {
-    return cart.map(function (i) {
+  function cartFingerprint(cart, customer) {
+    var lines = cart.map(function (i) {
       return (i.productId || i.slug) + "|" + (i.size || "") + "|" + i.qty;
     }).sort().join(";");
+    var c = customer || {};
+    return lines + "||" + [c.name, c.phone, c.address, c.city, c.pin]
+      .map(function (v) { return String(v || "").trim().toLowerCase(); }).join("|");
   }
-  function idempotencyKeyFor(cart) {
-    var fp = cartFingerprint(cart);
+  function idempotencyKeyFor(cart, customer) {
+    var fp = cartFingerprint(cart, customer);
     try {
       var saved = JSON.parse(sessionStorage.getItem(IDEM_KEY) || "null");
       if (saved && saved.fingerprint === fp && saved.key) return saved.key;
@@ -210,7 +215,7 @@
       return resolveItems(now);
     }).then(function (orderItems) {
       payload.items = orderItems;
-      return window.VaanijyamAPI.postOrder(payload, idempotencyKeyFor(now.concat([{ slug: "phone:" + phone, size: "", qty: 1 }])));
+      return window.VaanijyamAPI.postOrder(payload, idempotencyKeyFor(now, payload.customer));
     }).then(function (res) {
       var order = res && res.order;
       if (!order || !order.id) throw new Error("missing_order");
@@ -238,7 +243,12 @@
       done.scrollIntoView({ behavior: "smooth", block: "start" });
     }).catch(function (error) {
       /* Honest failure: no fake success, the bag stays untouched, and
-         the same idempotency key is reused if the customer retries. */
+         the same idempotency key is reused if the customer retries.
+         A 409 "already used with different details" clears the stored
+         key so the next submit starts fresh instead of looping. */
+      if (error && error.status === 409 && /different details/i.test(error.message || "")) {
+        clearIdempotencyKey();
+      }
       if (error && error.isServerError) {
         showError(S.esc(error.message) + WHATSAPP_FALLBACK);
       } else {

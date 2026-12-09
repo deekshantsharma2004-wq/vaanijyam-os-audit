@@ -187,6 +187,28 @@ async function bodyHashOf(b) {
    or "partially_configured" (only one set — if the secret alone is set,
    enforcement is ON and checkout will fail until the site key is set, so
    set the site key FIRST; see RUNBOOK_2026-12-10.md). */
+/* Outbound fetch deadline (Phase 2 lanes D/E): a receiver/endpoint that
+   accepts the connection and never responds must not hang scheduled()
+   or an order/lead request. AbortController cancels a well-behaved
+   fetch; the Promise.race deadline still returns even if the fetch
+   ignores the signal. A late rejection from the losing fetch is
+   swallowed so it can never surface as an unhandled rejection. */
+const OUTBOUND_FETCH_TIMEOUT_MS = 5000;
+async function fetchWithTimeout(url, opts = {}, ms = OUTBOUND_FETCH_TIMEOUT_MS) {
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  let timer = null;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      try { if (controller) controller.abort(); } catch { /* already settled */ }
+      reject(new Error("fetch_timeout"));
+    }, ms);
+  });
+  const request = Promise.resolve().then(() =>
+    fetch(url, controller ? { ...opts, signal: controller.signal } : opts));
+  request.catch(() => { /* race loser: deadline already reported */ });
+  try { return await Promise.race([request, deadline]); }
+  finally { clearTimeout(timer); }
+}
 function turnstileSecret(env) {
   return (env && (env.TURNSTILE_SECRET_KEY || env.TURNSTILE_SECRET)) || null;
 }
@@ -207,10 +229,34 @@ async function verifyTurnstile(env, req, b) {
   try {
     const form = new URLSearchParams({ secret, response: token });
     const ip = req.headers.get("CF-Connecting-IP"); if (ip) form.set("remoteip", ip);
-    const res = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify",
+    const res = await fetchWithTimeout("https://challenges.cloudflare.com/turnstile/v0/siteverify",
       { method: "POST", body: form });
-    const out = await res.json().catch(() => ({}));
-    return { connected: true, ok: out.success === true };
+    // Fail closed on every doubt: non-2xx (even with success:true in the
+    // body), malformed/non-object JSON, success !== true.
+    if (!res || res.ok !== true) return { connected: true, ok: false };
+    const out = await res.json().catch(() => null);
+    if (!out || typeof out !== "object" || Array.isArray(out) || out.success !== true)
+      return { connected: true, ok: false };
+    // Optional pinning, enforced only when the owner configures it
+    // (values are founder/Cloudflare inputs — none are invented here;
+    // unset = no hostname/action enforcement, status stays honest).
+    const expectedHosts = String((env && env.TURNSTILE_EXPECTED_HOSTNAME) || "")
+      .split(",").map(s => s.trim().toLowerCase()).filter(Boolean);
+    if (expectedHosts.length &&
+        !expectedHosts.includes(String(out.hostname || "").trim().toLowerCase()))
+      return { connected: true, ok: false };
+    const expectedAction = String((env && env.TURNSTILE_EXPECTED_ACTION) || "").trim();
+    if (expectedAction && out.action !== expectedAction)
+      return { connected: true, ok: false };
+    // Freshness when siteverify reports it: challenge_ts must parse and
+    // be at most 5 minutes old (60s future clock-skew allowance).
+    if (out.challenge_ts != null && out.challenge_ts !== "") {
+      const tsMs = Date.parse(out.challenge_ts);
+      const ageMs = Date.now() - tsMs;
+      if (!Number.isFinite(tsMs) || ageMs > 5 * 60 * 1000 || ageMs < -60 * 1000)
+        return { connected: true, ok: false };
+    }
+    return { connected: true, ok: true };
   } catch { return { connected: true, ok: false }; }
 }
 
@@ -299,9 +345,11 @@ function ensureBackendSchema(db) {
       await db.prepare("CREATE TABLE IF NOT EXISTS rate_limits (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, ip TEXT, at INTEGER)").run();
       await db.prepare("CREATE INDEX IF NOT EXISTS idx_rate_limits_kind_ip_at ON rate_limits(kind, ip, at)").run();
       await db.prepare("CREATE INDEX IF NOT EXISTS idx_rate_limits_at ON rate_limits(at)").run();
-      // Events dedup (P1): unique dedup_key = session|type|clientSeq for
-      // events that carry a client sequence; NULL otherwise (unique index
-      // permits many NULLs), so retries/replays insert nothing twice.
+      // Events dedup: unique dedup_key holds the v2 content+identity hash
+      // (handleEvents; legacy session|type|clampedSeq keys on pre-v2 rows
+      // are honoured there), so retries/replays insert nothing twice. The
+      // column/index already exist on deployed DBs — no migration needed
+      // for v2; this ALTER+index stays idempotent for older DBs.
       try { await db.prepare("ALTER TABLE analytics_events ADD COLUMN dedup_key TEXT").run(); }
       catch (e) { /* column already present (fresh schema.sql) */ }
       await db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_events_dedup_key ON analytics_events(dedup_key)").run();
@@ -543,6 +591,19 @@ async function sweepExpiredCod(db) {
 }
 
 /* ---- server-side snapshot/backup (owner-only) ---- */
+/* backupLog is server-owned (Phase 2 lane B): client PUTs can never
+   append/fabricate entries (stripped to current for every role in the
+   PUT handler). Only server flows write entries, always
+   verified:true/source:"server". Legacy client-recorded entries are
+   preserved untouched and presented as unverified in the admin.
+   The id ends in a letter on purpose: core validateState treats a
+   trailing "-<digits>" as a seq-backed numeric id and would demand
+   seq.backup stay ahead of it. */
+function serverBackupEntry(kind, format, actor, extra) {
+  return { id: uid("BACKUP-SRV-") + "x", kind, format, date: istToday(),
+    at: nowIso(), actor: actor || "owner", verified: true, source: "server",
+    ...(extra || {}) };
+}
 /* Fencing (Lane E): callers hold the write lock and pass its token.
    The insert itself is guarded atomically — it lands only if
    stateVersion is still the loaded version AND the lock row still
@@ -564,14 +625,30 @@ async function createSnapshot(db, createdBy, lockToken) {
     conds.push("EXISTS(SELECT 1 FROM meta WHERE key='writeLock' AND substr(value,1,?)=? AND CAST(substr(value,?) AS INTEGER)>?)");
     condBinds.push(lockToken.length, lockToken, lockToken.length + 2, Date.now());
   }
-  const ins = await db.prepare(
-    `INSERT INTO snapshots(id,created_at,created_by,state_version,bytes,sha256,data) SELECT ?,?,?,?,?,?,? WHERE ${conds.join(" AND ")}`)
-    .bind(id, exportedAt, createdBy || "owner", version, data.length, sha, data, ...condBinds).run();
-  if (!ins.meta || ins.meta.changes !== 1)
+  // Verified backupLog entry in the SAME conditional batch: it lands
+  // iff the snapshot lands (identical fencing conditions, one D1
+  // transaction). No stateVersion bump — a client save loaded before
+  // the snapshot still passes CAS and its backupLog is stripped to
+  // current server history in PUT, so the entry cannot be lost.
+  const backupEntry = serverBackupEntry("export", "snapshot", createdBy,
+    { snapshotId: id, sha256: sha, stateVersion: version, bytes: data.length });
+  await db.batch([
+    db.prepare(
+      `INSERT INTO snapshots(id,created_at,created_by,state_version,bytes,sha256,data) SELECT ?,?,?,?,?,?,? WHERE ${conds.join(" AND ")}`)
+      .bind(id, exportedAt, createdBy || "owner", version, data.length, sha, data, ...condBinds),
+    db.prepare(
+      `INSERT INTO backup_log(id,demo,data,updated_at) SELECT ?,0,?,? WHERE ${conds.join(" AND ")}`)
+      .bind(backupEntry.id, JSON.stringify(backupEntry), exportedAt, ...condBinds),
+  ]);
+  const landed = await db.prepare("SELECT id FROM snapshots WHERE id=?").bind(id).first();
+  if (!landed)
     throw conflictError("Workspace changed while creating the snapshot. Please retry.");
-  await db.prepare("DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY created_at DESC LIMIT 10)").run()
+  // B11 retention: keep newest 30 snapshots. With the daily cron that
+  // covers 7 daily + 4 weekly points in-DB (manual snapshots consume
+  // slots too); offsite export remains the durable weekly leg.
+  await db.prepare("DELETE FROM snapshots WHERE id NOT IN (SELECT id FROM snapshots ORDER BY created_at DESC LIMIT 30)").run()
     .catch(() => {});
-  return { id, createdAt: exportedAt, createdBy: createdBy || "owner", version, bytes: data.length, sha256: sha };
+  return { id, createdAt: exportedAt, createdBy: createdBy || "owner", version, bytes: data.length, sha256: sha, backupEntry };
 }
 
 /* ---- monitoring / alerting (Lane B) ----
@@ -692,7 +769,7 @@ async function notifyOwnerAlerts(db, env, activeAlerts) {
       return { status: "connected", sent: false, throttled: true };
   } catch { /* throttle record unreadable: still notify */ }
   try {
-    const res = await fetch(url, { method: "POST",
+    const res = await fetchWithTimeout(url, { method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ service: "vaanijyam-api", generatedAt: nowIso(),
         alerts: active.map(a => ({ code: a.code, severity: a.severity,
@@ -802,11 +879,25 @@ async function handleAuth(db, req, path) {
     const since = Date.now() - 15 * 60 * 1000;
     await ensureAuthSchema(db);
     if (password.length > 128) return fail(req, 401, "Email or password is incorrect.");
-    const lastSuccess = await db.prepare("SELECT MAX(at) AS at FROM login_attempts WHERE email=? AND success=1").bind(email).first();
+    // B7: throttle per IP+email pair (plus a higher per-IP cap), never
+    // per email alone — distributed failures must not lock the victim
+    // out from a fresh IP. A success from this pair clears its window.
+    const lastSuccess = await db.prepare("SELECT MAX(at) AS at FROM login_attempts WHERE email=? AND ip=? AND success=1").bind(email, ip).first();
     const failSince = Math.max(since, (lastSuccess && lastSuccess.at) || 0);
-    const attempts = await db.prepare("SELECT COUNT(*) AS n FROM login_attempts WHERE at>? AND success=0 AND (ip=? OR email=?)")
+    const attempts = await db.prepare("SELECT COUNT(*) AS n FROM login_attempts WHERE at>? AND success=0 AND ip=? AND email=?")
       .bind(failSince, ip, email).first();
-    if (attempts.n >= 10) {
+    const ipAttempts = await db.prepare("SELECT COUNT(*) AS n FROM login_attempts WHERE at>? AND success=0 AND ip=?")
+      .bind(since, ip).first();
+    // F8 shared-NAT review: the per-IP cap must not lock out an
+    // established IP+email pair (a pair that has signed in successfully
+    // from this IP in the last 30 days) because other accounts behind
+    // the same NAT address failed. The pair cap above still applies to
+    // that pair, and accounts with no successful history from the IP
+    // still hit the per-IP cap — credential stuffing across accounts
+    // from one IP stays throttled.
+    const trustedPair = !!(lastSuccess && lastSuccess.at &&
+      lastSuccess.at > Date.now() - 30 * 24 * 3600 * 1000);
+    if (attempts.n >= 10 || (ipAttempts.n >= 30 && !trustedPair)) {
       logEvent("warn", "suspicious_login", { method: req.method, path, status: 429, code: "login_throttled" });
       return fail(req, 429, "Too many sign-in attempts. Please wait 15 minutes and try again.");
     }
@@ -818,8 +909,11 @@ async function handleAuth(db, req, path) {
     } else {
       await pbkdf2(password, "00".repeat(16), 100000); // equalise timing
     }
-    await db.prepare("INSERT INTO login_attempts(email,ip,at,success) VALUES(?,?,?,?)").bind(email, ip, Date.now(), ok ? 1 : 0).run();
-    if (!ok || user.disabled) return fail(req, 401, "Email or password is incorrect.");
+    // Disabled account with the correct password is a failed login for
+    // audit/throttle (never recorded as success, never clears window).
+    const loginOk = ok && !(user && user.disabled);
+    await db.prepare("INSERT INTO login_attempts(email,ip,at,success) VALUES(?,?,?,?)").bind(email, ip, Date.now(), loginOk ? 1 : 0).run();
+    if (!loginOk) return fail(req, 401, "Email or password is incorrect.");
     await db.prepare("UPDATE users SET last_login_at=? WHERE id=?").bind(nowIso(), user.id).run();
     const token = await createSession(db, user.id);
     return json(req, 200, { ok: true, token, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
@@ -910,6 +1004,18 @@ async function handleAuth(db, req, path) {
 
 /* ---------------- public storefront ---------------- */
 function phoneDigits(p) { return String(p || "").replace(/\D/g, "").slice(-10); }
+// F9: strict public-input phone validation, mirroring storefront
+// validPhone — only the recognised +91/91/0 prefixes are stripped.
+// Arbitrary extra digits/letters are rejected, never slice-normalised
+// into a different number. Returns the 10-digit core or null.
+function validPhoneInput(p) {
+  const raw = String(p == null ? "" : p).trim();
+  if (!/^\+?[\d\s().-]+$/.test(raw)) return null;
+  let d = raw.replace(/\D/g, "");
+  if (d.length === 12 && d.startsWith("91")) d = d.slice(2);
+  else if (d.length === 11 && d.startsWith("0")) d = d.slice(1);
+  return /^[6-9]\d{9}$/.test(d) ? d : null;
+}
 async function handleOrder(db, req, env) {
   const idemKey = cap(req.headers.get("Idempotency-Key"), 100);
   if (!idemKey) return fail(req, 422, "Missing Idempotency-Key.");
@@ -948,9 +1054,13 @@ async function handleOrder(db, req, env) {
     if (!(await rateLimit(db, req, "order", 30, 3600 * 1000))) { await releaseClaim(); return fail(req, 429, "Too many order attempts. Please wait or message us on WhatsApp."); }
     if (b.paymentMethod && b.paymentMethod !== "COD") { await releaseClaim(); return fail(req, 422, "Online payment is not connected yet. Cash on Delivery is available."); }
     const c = b.customer || {};
-    const name = cap(c.name, 80), phone = phoneDigits(c.phone), city = cap(c.city, 60),
-          address = cap(c.address, 300), pin = cap(c.pin, 6), email = cap(c.email, 120);
-    if (!name || phone.length !== 10 || !city || !address || !/^\d{6}$/.test(pin)) { await releaseClaim(); return fail(req, 422, "Please complete your name, 10-digit mobile number, address, city and 6-digit PIN code."); }
+    const name = cap(c.name, 80), phone = validPhoneInput(c.phone), city = cap(c.city, 60),
+          address = cap(c.address, 300), pin = String(c.pin == null ? "" : c.pin).trim(),
+          email = cap(c.email, 120);
+    // F9: PIN is validated exactly as supplied — a 7-digit PIN is
+    // rejected, never truncated to a different 6-digit PIN.
+    if (!name || !phone || !city || !address || !/^[1-9]\d{5}$/.test(pin)) { await releaseClaim(); return fail(req, 422, "Please complete your name, valid 10-digit mobile number, address, city and valid 6-digit PIN code."); }
+    if (email && !validEmail(email)) { await releaseClaim(); return fail(req, 422, "Please enter a valid email address, or leave it blank."); }
     if (!Array.isArray(b.items) || !b.items.length || b.items.length > 50) { await releaseClaim(); return fail(req, 422, "Your bag is empty."); }
     // Per-phone velocity (P0-3), keyed by a phone hash so the rate-limit
     // table does not store raw phone numbers.
@@ -1072,7 +1182,8 @@ async function handleLead(db, req, env) {
   try {
     if (!(await rateLimit(db, req, "lead", 30, 3600 * 1000))) { await releaseLeadClaim(); return fail(req, 429, "Too many enquiries. Please wait or message us on WhatsApp."); }
     const phone = cap(b.phone, 24);
-    if (phone && phoneDigits(phone).length !== 10) { await releaseLeadClaim(); return fail(req, 422, "Please enter a valid 10-digit mobile number."); }
+    if (phone && !validPhoneInput(phone)) { await releaseLeadClaim(); return fail(req, 422, "Please enter a valid 10-digit mobile number."); }
+    if (b.email && !validEmail(cap(b.email, 120))) { await releaseLeadClaim(); return fail(req, 422, "Please enter a valid email address, or leave it blank."); }
     if (phone) {
       const phoneKey = "ph:" + (await sha256Hex("phone:" + phoneDigits(phone))).slice(0, 32);
       if (!(await rateLimit(db, req, "lead_phone", 10, 3600 * 1000, phoneKey))) {
@@ -1139,53 +1250,134 @@ async function handleEvents(db, req) {
   const productIds = new Set((await db.prepare("SELECT id FROM products").all()).results.map(r => r.id));
   const websiteOrders = new Set((await db.prepare("SELECT id FROM orders WHERE channel='Website'").all()).results.map(r => r.id));
   const purchaseSeen = new Set((await db.prepare("SELECT data FROM analytics_events WHERE type='purchase'").all()).results.map(r => { try { return JSON.parse(r.data).orderId; } catch { return null; } }));
-  const dedupKeyOf = (e) => {
-    const t = EVENT_TYPE_MAP[e && e.type];
-    if (!t || !Number.isInteger(e.seq)) return null;
-    return (cap(e.sessionId, 60) || "unknown") + "|" + t + "|" +
-      Math.max(0, Math.min(100000, e.seq));
+  /* Analytics dedup v2 (Phase 2 lane C). dedup_key =
+     "v2:" + sha256(canonicalJson({content, identity})) where content is
+     the server-normalised event (type/session/source/medium/device/path/
+     product/category/searchTerm/results/orderId) and identity is whatever
+     the client sent: eventId/clientEventId (validated, <=80), unclamped
+     safe-integer seq, and/or safe-integer client ts. Including content
+     means a seq/eventId collision with different content is a distinct
+     event, never silently discarded; including identity means distinct
+     repeats (new seq/ts/eventId) are counted, while an exact replay
+     hashes identically and is dropped. No-identity events hash content +
+     server date: an exact same-day replay dedupes (a genuinely repeated
+     identical no-identity event same day is indistinguishable from a
+     replay and counts once — clients needing repeat counting must send
+     seq/eventId/ts; see API_CONTRACT.md). Legacy compat: pre-v2 rows carry
+     session|type|clampedSeq keys; a candidate whose legacy key exists AND
+     whose content matches that row is a replay of it, but different
+     content under the same legacy key is accepted. No schema change:
+     reuses the dedup_key column + unique index (ON CONFLICT DO NOTHING
+     below is the cross-isolate backstop; the write lock serialises
+     in-process batches). */
+  const today = istToday();
+  const validEventId = (v) => {
+    const s = v == null ? "" : String(v).trim();
+    // Reject (not truncate) over-long ids: truncation would merge
+    // distinct ids sharing an 80-char prefix into one identity.
+    return s.length <= 80 && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$/.test(s) ? s : null;
   };
-  const candidateKeys = [...new Set(list.map(dedupKeyOf).filter(Boolean))];
-  const dedupSeen = new Set();
-  if (candidateKeys.length) {
-    const rows = await db.prepare(
-      "SELECT dedup_key FROM analytics_events WHERE dedup_key IN (" +
-      candidateKeys.map(() => "?").join(",") + ")").bind(...candidateKeys).all();
-    for (const r of rows.results) dedupSeen.add(r.dedup_key);
-  }
-  const seq = JSON.parse((await metaGet(db, "seq")) || "{}");
-  const stmts = []; let accepted = 0;
+  const prepared = [];
   for (const e of list) {
     const type = EVENT_TYPE_MAP[e && e.type];
     if (!type) continue;
     if (e.productId && !productIds.has(cap(e.productId, 60))) continue;
     if (type === "purchase" && (!e.orderId || !websiteOrders.has(cap(e.orderId, 40)) || purchaseSeen.has(cap(e.orderId, 40)))) continue;
     if (type === "purchase") purchaseSeen.add(cap(e.orderId, 40));
-    const dedupKey = dedupKeyOf(e);
-    if (dedupKey) {
-      if (dedupSeen.has(dedupKey)) continue; // replay/retry: already recorded
-      dedupSeen.add(dedupKey);
-    }
-    seq.event = (seq.event || 0) + 1;
     const rec = {
-      id: "EVT-" + seq.event, date: istToday(),
+      date: today,
       sessionId: cap(e.sessionId, 60) || "unknown", type,
-      source: /^[a-z0-9_-]{1,40}$/i.test(cap(e.source, 40)) ? cap(e.source, 40) : "direct", medium: /^[a-z0-9_-]{0,40}$/i.test(cap(e.medium, 40)) ? cap(e.medium, 40) : "",
+      source: /^[a-z0-9_-]{1,40}$/i.test(cap(e.source, 40)) ? cap(e.source, 40).toLowerCase() : "direct", medium: /^[a-z0-9_-]{0,40}$/i.test(cap(e.medium, 40)) ? cap(e.medium, 40).toLowerCase() : "",
       device: e.device === "desktop" ? "desktop" : "mobile",
       path: cap(e.path, 120).split("?")[0],
     };
+    // A-low: dedup identity hashes the FULL sessionId (stored form stays
+    // capped at 60) so sessions differing after char 60 never merge.
+    const fullSessionId = cap(e.sessionId, 500) || "unknown";
     if (e.productId) rec.productId = cap(e.productId, 60);
     if (e.category && /^[a-z0-9-]{1,60}$/i.test(cap(e.category, 60))) rec.category = cap(e.category, 60);
+    let fullSearchTerm = null;
     if (e.query && !/@|\d{4,}/.test(String(e.query))) {
-      const coarse = cap(e.query, 80).split(/\s+/).slice(0, 3).join(" ");
-      if (/^[a-zA-Z][a-zA-Z\s-]*$/.test(coarse)) rec.searchTerm = coarse;
+      const coarseFull = cap(e.query, 80).trim().replace(/\s+/g, " ");
+      if (/^[a-zA-Z][a-zA-Z\s-]*$/.test(coarseFull)) {
+        // Stored form stays privacy-coarse (first 3 words); the dedup
+        // hash uses the full coarse query so distinct searches sharing
+        // 3 words do not merge. The full query is never stored.
+        rec.searchTerm = coarseFull.split(" ").slice(0, 3).join(" ");
+        fullSearchTerm = coarseFull.toLowerCase();
+      }
     }
     if (Number.isInteger(e.results)) rec.results = Math.max(0, Math.min(10000, e.results));
-    if (Number.isInteger(e.seq)) rec.clientSeq = Math.max(0, Math.min(100000, e.seq));
+    // Unclamped, safe integers only: seq 100001 and 200000 (or negatives)
+    // are distinct identities; a non-safe seq is absent identity, not a
+    // clamped collision, and the event itself is still accepted.
+    const clientSeq = Number.isSafeInteger(e.seq) ? e.seq : null;
+    if (clientSeq !== null) rec.clientSeq = clientSeq;
+    const clientEventId = validEventId(e.eventId) || validEventId(e.clientEventId);
+    if (clientEventId) rec.clientEventId = clientEventId;
     if (type === "purchase" && e.orderId) rec.orderId = cap(e.orderId, 40);
+    const rawTs = e.ts ?? e.clientTs ?? e.timestamp ?? e.clientTimestamp;
+    const clientTs = Number.isSafeInteger(rawTs) && rawTs > 0 ? rawTs : null;
+    const content = {
+      type: rec.type, sessionId: fullSessionId, source: rec.source,
+      medium: rec.medium, device: rec.device, path: rec.path,
+      productId: rec.productId || null, category: rec.category || null,
+      searchTerm: fullSearchTerm,
+      results: rec.results ?? null, orderId: rec.orderId || null,
+    };
+    // Legacy (pre-v2) rows stored capped session + 3-word searchTerm;
+    // compare against that shape so their replays still dedupe.
+    const legacyContent = { ...content, sessionId: rec.sessionId,
+      searchTerm: rec.searchTerm || null };
+    const identity = { eventId: clientEventId, seq: clientSeq, ts: clientTs };
+    const hasIdentity = clientEventId !== null || clientSeq !== null || clientTs !== null;
+    const legacyKey = Number.isInteger(e.seq)
+      ? rec.sessionId + "|" + type + "|" + Math.max(0, Math.min(100000, e.seq))
+      : null;
+    prepared.push({ rec, content, legacyContent, legacyKey,
+      hashInput: hasIdentity ? { v: 2, content, identity } : { v: 2, content, date: today } });
+  }
+  await Promise.all(prepared.map(async (p) => {
+    p.dedupKey = "v2:" + await sha256Hex(canonicalJson(p.hashInput));
+  }));
+  const candidateKeys = [...new Set(
+    prepared.flatMap(p => [p.dedupKey, p.legacyKey]).filter(Boolean))];
+  const existing = new Map();
+  if (candidateKeys.length) {
+    const rows = await db.prepare(
+      "SELECT dedup_key,data FROM analytics_events WHERE dedup_key IN (" +
+      candidateKeys.map(() => "?").join(",") + ")").bind(...candidateKeys).all();
+    for (const r of rows.results) existing.set(r.dedup_key, r.data);
+  }
+  const legacyContentOf = (data) => {
+    try {
+      const r = JSON.parse(data);
+      return canonicalJson({
+        type: r.type || null, sessionId: r.sessionId || "unknown",
+        source: String(r.source || "direct").toLowerCase(), medium: String(r.medium || "").toLowerCase(),
+        device: r.device === "desktop" ? "desktop" : "mobile",
+        path: r.path || "", productId: r.productId || null,
+        category: r.category || null, searchTerm: r.searchTerm || null,
+        results: r.results ?? null, orderId: r.orderId || null,
+      });
+    } catch { return null; }
+  };
+  const seq = JSON.parse((await metaGet(db, "seq")) || "{}");
+  const stmts = []; let accepted = 0;
+  const seenInBatch = new Set(); const legacyConsumed = new Set();
+  for (const p of prepared) {
+    if (existing.has(p.dedupKey) || seenInBatch.has(p.dedupKey)) continue; // exact replay
+    if (p.legacyKey && existing.has(p.legacyKey) && !legacyConsumed.has(p.legacyKey)
+        && legacyContentOf(existing.get(p.legacyKey)) === canonicalJson(p.legacyContent)) {
+      legacyConsumed.add(p.legacyKey); // replay of a pre-v2 row, once
+      continue;
+    }
+    seenInBatch.add(p.dedupKey);
+    seq.event = (seq.event || 0) + 1;
+    const rec = { id: "EVT-" + seq.event, ...p.rec };
     stmts.push(db.prepare(
       "INSERT INTO analytics_events(id,demo,type,date,session_id,source,product_id,data,updated_at,dedup_key) VALUES(?,0,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING"
-    ).bind(rec.id, rec.type, rec.date, rec.sessionId, rec.source, rec.productId || null, JSON.stringify(rec), nowIso(), dedupKey));
+    ).bind(rec.id, rec.type, rec.date, rec.sessionId, rec.source, rec.productId || null, JSON.stringify(rec), nowIso(), p.dedupKey));
     accepted++;
   }
   if (accepted) {
@@ -1207,7 +1399,16 @@ async function handleEvents(db, req) {
       "INSERT INTO meta(key,value) VALUES('seq',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
       .bind(JSON.stringify(seq));
     try {
-      await db.batch([guard, ...stmts, seqUpsert, db.prepare("DELETE FROM cas_guard")]);
+      const batchResults = await db.batch([guard, ...stmts, seqUpsert, db.prepare("DELETE FROM cas_guard")]);
+      // accepted = rows actually inserted, not rows planned: an
+      // ON CONFLICT DO NOTHING row (dedup race in another isolate, or an
+      // EVT-id collision) reports meta.changes 0 and must not be counted.
+      // D1 always reports meta.changes; if a driver omitted it, fall back
+      // to the planned count rather than under-reporting.
+      const insertResults = Array.isArray(batchResults) ? batchResults.slice(1, 1 + stmts.length) : [];
+      if (insertResults.length === stmts.length
+          && insertResults.every(r => r && r.meta && Number.isInteger(r.meta.changes)))
+        accepted = insertResults.reduce((n, r) => n + (r.meta.changes > 0 ? 1 : 0), 0);
     } catch (e) {
       const lock = await metaGet(db, "writeLock").catch(() => null);
       const lockExpiry = lock && lock.includes("|") ? parseInt(lock.split("|")[1], 10) : 0;
@@ -1275,12 +1476,12 @@ function roleCan(role, permission) {
 const FINANCE_PROTECTED = ["expenses", "payments", "credits", "dayCloses"];
 const PROTECTED = {
   owner: [],
-  manager: [...FINANCE_PROTECTED, "staff"],
+  manager: [...FINANCE_PROTECTED, "staff", "backupLog"],
   staff: [...FINANCE_PROTECTED, "settings", "staff", "products", "automations", "messageTemplates", "flows", "sitePages", "siteBanners", "vendors", "purchaseOrders", "backupLog", "campaigns", "contentPosts"],
   sales: [...FINANCE_PROTECTED, "settings", "staff", "products", "automations", "messageTemplates", "flows", "sitePages", "siteBanners", "vendors", "purchaseOrders", "backupLog", "campaigns", "contentPosts"],
   support: [...FINANCE_PROTECTED, "settings", "staff", "products", "automations", "messageTemplates", "flows", "sitePages", "siteBanners", "vendors", "purchaseOrders", "backupLog", "campaigns", "contentPosts", "orders", "shipments", "returns", "ledger"],
   warehouse: [...FINANCE_PROTECTED, "settings", "staff", "products", "automations", "messageTemplates", "flows", "sitePages", "siteBanners", "vendors", "backupLog", "campaigns", "contentPosts", "customers", "leads", "chats", "reviews", "issues"],
-  marketer: [...FINANCE_PROTECTED, "settings", "staff", "products", "backupLog", "orders", "shipments", "returns", "ledger", "vendors", "purchaseOrders", "customers", "leads", "chats", "customerNotes", "reviews", "issues", "feedback", "waitlist"],
+  marketer: [...FINANCE_PROTECTED, "settings", "staff", "products", "backupLog", "orders", "shipments", "returns", "ledger", "vendors", "purchaseOrders", "customers", "leads", "chats", "customerNotes", "reviews", "issues", "feedback", "waitlist", "messageTemplates", "flows"],
   viewer: [],
 };
 const STRIPPED = {
@@ -1297,21 +1498,48 @@ function maskText(v) {
   // a following house number or PIN ("+91-9812345678 77 … 302001",
   // "9812345678 302001", "0 98123 45678 302001") can never be absorbed
   // into the match and make it fail the 10-digit test (audit2 V3
-  // residual). (?<!\d)/(?!\d) keep it from eating part of a longer
-  // contiguous number (ids, AWBs); known phones/PINs merged into a
-  // longer digit string are still removed by scrubPii's literal pass.
+  // residual). Alphanumeric boundaries (?<![A-Za-z0-9])/(?![A-Za-z0-9])
+  // keep it from matching inside a longer alphanumeric token — random
+  // hex record ids can contain 10 consecutive digits starting 6-9, and
+  // masking inside an id corrupted it so unchanged manager/warehouse
+  // save-backs were refused as deletions (finding H). Known
+  // phones/PINs merged into a longer digit string are still removed
+  // by scrubPii's literal pass in free text.
   const sep = "[\\s().-]{0,3}";
   // An immediately following 6-digit PIN ("9812345678 302001",
   // "9812345678-302001") is consumed with the phone even when it is
   // not a known customer's PIN; known PINs anywhere else are removed
   // by scrubPii's literal pass.
   const phone = new RegExp(
-    "(?<!\\d)(?:\\(\\+91\\)|\\+91|\\(91\\)|91|\\(0\\)|0)?" + sep +
-    "\\(?[6-9](?:" + sep + "\\d){9}(?!\\d)" +
+    "(?<![A-Za-z0-9])(?:\\(\\+91\\)|\\+91|\\(91\\)|91|\\(0\\)|0)?" + sep +
+    "\\(?[6-9](?:" + sep + "\\d){9}(?![A-Za-z0-9])" +
     "(?:[\\s,-]{1,3}[1-9]\\d{5}(?!\\d))?", "g");
   return String(v == null ? "" : v)
     .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[masked]")
-    .replace(phone, "[masked]");
+    .replace(phone, "[masked]")
+    // A-low glued forms: "call7000011111" / "70000_11111". The
+    // lookbehind excludes hyphen/underscore-joined id tokens
+    // (TASK-…, CUST-…), and id/*Id fields are scrub-exempt anyway.
+    // F10: single-letter prefix ("a7000011111") and suffix-glued
+    // ("7000011111call") forms are masked too; the hyphen/underscore
+    // lookbehind still protects id tokens ("TASK-9812345678abcdef"
+    // stays verbatim), and masked free text is restored from server
+    // state on save-back so masking can never corrupt a record.
+    .replace(/(?<![A-Za-z0-9_-])([A-Za-z]+)[6-9]\d{9}(?![0-9])/g, "$1[masked]")
+    .replace(/(?<![A-Za-z0-9_-])[6-9]\d{9}(?=[A-Za-z])/g, "[masked]")
+    .replace(/(?<![A-Za-z0-9_-])[6-9]\d{4}_\d{5}(?![0-9])/g, "[masked]");
+}
+// Standalone + glued ("pin302001") PIN masking. ONE definition used by
+// filterStateForRole, history and the PUT audit alignment so the three
+// copies can never drift (capped-audit alignment depends on it).
+// F10: single-letter prefix ("p302001") and suffix-glued ("302001pin")
+// forms masked too; hyphen/underscore id tokens stay verbatim.
+function maskPinText(v) {
+  return typeof v === "string"
+    ? v.replace(/(?<![A-Za-z0-9])[1-9]\d{5}(?![A-Za-z0-9])/g, "[masked]")
+        .replace(/(?<![A-Za-z0-9_-])([A-Za-z]+)[1-9]\d{5}(?![0-9])/g, "$1[masked]")
+        .replace(/(?<![A-Za-z0-9_-])[1-9]\d{5}(?=[A-Za-z])/g, "[masked]")
+    : v;
 }
 function collectPiiStrings(state) {
   // Known customer/lead PII that must not survive anywhere in a
@@ -1376,15 +1604,19 @@ function scrubPatterns(pii) {
     if (/^\+?[\d\s().-]+$/.test(needle) && (digits.length === 6 || digits.length >= 10)) {
       // Known phone/PIN literal: match the exact digit sequence with
       // optional separators between digits (spaced/grouped variants)
-      // and, for phones, an optional +91/91/0 prefix. No digit
-      // boundary requirement — a known phone/PIN merged against a
-      // house number or each other ("9812345678-302001",
-      // "+91-9812345678") is still removed, and the match is bounded
-      // to exactly those digits so following numbers are not eaten.
+      // and, for phones, an optional +91/91/0 prefix. A known
+      // phone/PIN merged against a house number or each other
+      // ("9812345678-302001", "+91-9812345678") is still removed,
+      // and the match is bounded to exactly those digits so
+      // following numbers are not eaten. F10: alphanumeric/hyphen/
+      // underscore boundaries keep the literal from masking inside
+      // an id token ("TASK-9812345678abcdef" stays verbatim even
+      // when the digits are a known phone); glued letter forms are
+      // covered by maskText/maskPinText instead.
       const core = digits.length >= 10 ? digits.slice(-10) : digits;
       const body = core.split("").join("[\\s().-]{0,3}");
       const prefix = digits.length >= 10 ? "(?:\\+91|91|0)?[\\s().-]{0,3}" : "";
-      return new RegExp(prefix + body, "g");
+      return new RegExp("(?<![A-Za-z0-9_-])" + prefix + body + "(?![A-Za-z0-9])", "g");
     }
     const esc = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     return new RegExp("(?<![A-Za-z0-9_-])" + esc + "(?![A-Za-z0-9_-])", "gi");
@@ -1402,7 +1634,16 @@ function scrubPii(value, pii) {
   if (Array.isArray(value)) return value.map(v => scrubPii(v, pii));
   if (value && typeof value === "object") {
     const out = {};
-    for (const [k, v] of Object.entries(value)) out[k] = scrubPii(v, pii);
+    for (const [k, v] of Object.entries(value)) {
+      // Identifiers are not PII and are never scrubbed (finding H):
+      // a phone-like digit run inside a random hex id/*Id (or a
+      // sha256) must survive verbatim, else the masked payload no
+      // longer matches the server record and save-back breaks. This
+      // also stops the known-phone/PIN literal pass eating an id
+      // that happens to contain a customer's phone digits.
+      out[k] = typeof v === "string" && (k === "id" || /Id$/.test(k) || k === "sha256")
+        ? v : scrubPii(v, pii);
+    }
     return out;
   }
   return value;
@@ -1480,8 +1721,7 @@ function filterStateForRole(state, role) {
     // or not (audit detail is the V3-residual leak site). Warehouse
     // save-back restores audit/ledger prefixes and task/issue titles
     // server-side, so this cannot break a legitimate save.
-    const maskPin = (v) => typeof v === "string"
-      ? v.replace(/(?<!\d)[1-9]\d{5}(?!\d)/g, "[masked]") : v;
+    const maskPin = maskPinText;
     out.audit = (out.audit || []).map(a => ({ ...a, detail: maskPin(a.detail) }));
     out.tasks = (out.tasks || []).map(t => ({ ...t, title: maskPin(t.title) }));
     out.issues = (out.issues || []).map(i => ({ ...i, title: maskPin(i.title) }));
@@ -1517,7 +1757,7 @@ const FIELD_ALLOW = {
   customerNotes: [],
   waitlist: ["status"],
   issues: ["status", "resolutionNote", "resolvedDate", "reopenCount", "owner", "priority", "linkedTaskId", "assignedTo", "assignee", "assignedToId", "assignedAt", "assignedAtIso", "statusChangedAt", "statusChangedAtIso", "timestampPrecision"],
-  reviews: ["status", "responseText", "publishedDate"],
+  reviews: ["status", "responseText", "publishedDate", "rejectionReason"],
   feedback: [],
   campaigns: ["status", "approvedBy", "scheduledDate", "audienceIds", "audienceSnapshot", "results"],
   contentPosts: ["status", "approvedBy", "approvalDate", "scheduledDate", "publishedDate", "publishedManually", "metrics", "metricsSource"],
@@ -1534,10 +1774,170 @@ const ALL_COLLECTIONS = ["products", "ledger", "orders", "customers", "chats", "
   "customerNotes", "automations", "automationRuns", "reviews", "feedback", "campaigns",
   "issues", "messageTemplates", "flows", "waitlist", "staff", "shipments", "sitePages",
   "siteBanners", "vendors", "purchaseOrders", "backupLog", "dayCloses"];
+/* Order/payment state machines (core transitionOrder), shared by the
+   low-role gate and the non-owner gate so manager is held to exactly
+   the same tables (F1 — manager previously had no table at all). */
+const ORDER_MOVES = { new: ["new", "confirmed", "cancelled"], confirmed: ["confirmed", "packed", "cancelled"],
+  packed: ["packed", "shipped", "cancelled"], shipped: ["shipped", "delivered"],
+  delivered: ["delivered"], cancelled: ["cancelled"] };
+const PAY_MOVES = { pending_cod: ["pending_cod", "collected", "cancelled"],
+  pending: ["pending", "paid", "failed", "cancelled"], failed: ["failed", "paid", "cancelled"],
+  paid: ["paid", "refund_pending"], collected: ["collected"],
+  refund_pending: ["refund_pending", "cancelled"], cancelled: ["cancelled"] };
+/* F6: an address fix must land on a deliverable address shape (B8
+   rules mirrored) — non-blank address/city and a valid 6-digit PIN.
+   Returns an error string or null. */
+function addressShapeError(after) {
+  if (!String(after.deliveryAddress || "").trim() ||
+      !String(after.deliveryCity || "").trim() ||
+      !/^[1-9]\d{5}$/.test(String(after.deliveryPin || "").trim()))
+    return "Delivery address fix needs a non-blank address, city and valid 6-digit PIN code.";
+  return null;
+}
+/* Ledger appends (shared low-role + manager, B6): each entry must be
+   explained by a validated transition in this same save, matching
+   product/size/qty exactly, or be a manual adjustment with reason
+   note + matching audit entry (warehouse/manager only). No stock is
+   minted without that trace. Returns an error string or null. */
+function authorizeLedgerAppends(current, incoming, role) {
+  const deny = (msg) => msg;
+  const byId = (list) => new Map((list || []).filter(r => r && r.id != null).map(r => [r.id, r]));
+  const cur = {}, inc = {}, newRecs = {};
+  for (const k of ALL_COLLECTIONS) {
+    cur[k] = byId(current[k]); inc[k] = byId(incoming[k]);
+    newRecs[k] = [...inc[k].values()].filter(r => !cur[k].has(r.id));
+  }
+// Ledger appends: each must be explained by a validated transition in
+// this same save, matching product/size/qty exactly.
+const appendedLedger = (incoming.ledger || []).slice((current.ledger || []).length);
+{
+  const expected = [];
+  const aggItems = (items) => {
+    const m = {};
+    for (const it of items || []) {
+      const key = it.productId + "|" + String(it.size);
+      m[key] = m[key] || { productId: it.productId, size: it.size, qty: 0 };
+      m[key].qty += it.qty;
+    }
+    return Object.values(m);
+  };
+  const expect = (type, ref, items) => aggItems(items).forEach(it =>
+    expected.push({ type, ref, productId: it.productId, size: String(it.size), qty: it.qty }));
+  for (const o of newRecs.orders) expect("reservation", o.id, o.items);
+  for (const [id, before] of cur.orders) {
+    const after = inc.orders.get(id); if (!after) continue;
+    if (before.status !== "confirmed" && after.status === "confirmed" && !before.stockReserved && after.stockReserved) {
+      expect("reservation", id, after.items);
+    }
+    if (before.status === "packed" && after.status === "shipped") expect("sale", id, after.items);
+    if (after.status === "cancelled" && before.status !== "cancelled" &&
+        before.stockReserved && !isRtoReceive(cur, inc, id)) {
+      // RTO receive restocks via the shipment transition below; the
+      // reservation was already consumed by the dispatch sale, so no
+      // release entry is expected (or wanted) on top of the restock.
+      expect("release", id, after.items);
+    }
+    // Legacy unreserved order reserved at pack/dispatch (core fix):
+    // reservation ledger must accompany the transition.
+    if (!before.stockReserved && after.stockReserved &&
+        ((before.status === "confirmed" && after.status === "packed") ||
+         (before.status === "packed" && after.status === "shipped"))) {
+      expect("reservation", id, after.items);
+    }
+  }
+  for (const [id, before] of cur.returns) {
+    const after = inc.returns.get(id); if (!after) continue;
+    if (before.status === "pending_inspection" && after.status === "approved") {
+      expect(after.disposition === "quarantine" ? "return_quarantine" : "return_restock", id, after.items);
+    }
+    const bHold = before.exchangeHold, aHold = after.exchangeHold;
+    if (aHold && aHold.status === "held" && !(bHold && bHold.status === "held")) {
+      expect("reservation", id, [aHold]);
+    }
+    if (bHold && bHold.status === "held" && aHold &&
+        ["released", "expired"].includes(aHold.status)) {
+      expect("release", id, [bHold]);
+    }
+  }
+  for (const r of newRecs.returns) {
+    if (r.exchangeHold && r.exchangeHold.status === "held") {
+      expect("reservation", r.id, [r.exchangeHold]);
+    }
+  }
+  for (const [id, before] of cur.shipments) {
+    const after = inc.shipments.get(id); if (!after) continue;
+    if (before.status === "rto-initiated" && after.status === "rto-received") {
+      const o = inc.orders.get(after.orderId);
+      if (o) expect("return_restock", id, o.items);
+    }
+  }
+  for (const [id, before] of cur.purchaseOrders) {
+    const after = inc.purchaseOrders.get(id); if (!after) continue;
+    const added = (after.receivedLines || []).slice((before.receivedLines || []).length)
+      .filter(x => x.qty > 0);
+    if (added.length) expect("receiving", id, added);
+  }
+  // Warehouse/manager manual stock adjustment (B6: manager needs core adjustStock pattern only —
+  // manual ref, reason note, matching audit entry in this save, and
+  // outgoing types bounded by current available stock.
+  // F4: each manual entry CONSUMES one matching audit trace — one
+  // stock_<type> audit entry can no longer cover N ledger entries.
+  // The trace must also name the entry's qty (core adjustStock writes
+  // "<name> size <size> qty <qty> — <note>"), so a trace for qty 5
+  // cannot explain a qty 100000 entry.
+  const appendedAudit = (incoming.audit || []).slice((current.audit || []).length);
+  const manualOk = (e) => {
+    if (role !== "warehouse" && role !== "manager") return false;
+    if (!["receiving", "damage", "adjustment_in", "adjustment_out", "quarantine", "release_quarantine"].includes(e.type)) return false;
+    if (e.ref !== "manual" || !String(e.note || "").trim()) return false;
+    const qtyRe = new RegExp("(?:^|\\s)qty\\s+" + e.qty + "(?:\\s|—|-|$)");
+    const traceIdx = appendedAudit.findIndex(a => a.action === "stock_" + e.type &&
+      a.ref === e.productId && qtyRe.test(String(a.detail || "")));
+    if (traceIdx === -1) return false;
+    // Mirror core adjustStock's own cap (100000) server-side so a raw
+    // PUT cannot exceed what the legitimate UI flow can produce;
+    // incoming types (adjustment_in/receiving) are otherwise unbounded.
+    if (!Number.isInteger(e.qty) || e.qty < 1 || e.qty > 100000) return false;
+    const bal = Core.balances(current, e.productId, e.size);
+    if (["damage", "adjustment_out", "quarantine"].includes(e.type) && e.qty > bal.available) return false;
+    if (e.type === "release_quarantine" && e.qty > bal.quarantine) return false;
+    appendedAudit.splice(traceIdx, 1); // consume the trace (F4)
+    return true;
+  };
+  for (const e of appendedLedger) {
+    const idx = expected.findIndex(x => x.type === e.type && x.ref === e.ref &&
+      x.productId === e.productId && x.size === String(e.size) && x.qty === e.qty);
+    if (idx !== -1) { expected.splice(idx, 1); continue; }
+    if (manualOk(e)) continue;
+    return deny("Stock ledger entry (" + e.type + ") is not explained by a validated action in this save.");
+  }
+  if (expected.length) {
+    return deny("This save is missing the stock ledger entries its transitions require.");
+  }
+}
+  return null;
+}
+
+/* RTO receive is the one legitimate shipped -> cancelled order move
+   (core transitionShipment receive_rto): the shipment must move
+   rto-initiated -> rto-received in the same save. Money rules still
+   apply on top (paid -> refund_pending is a money-role move with
+   server replay; manager cannot do it). */
+function isRtoReceive(cur, inc, orderId) {
+  const shipBefore = [...cur.shipments.values()].find(sh => sh.orderId === orderId);
+  if (!shipBefore || shipBefore.status !== "rto-initiated") return false;
+  const shipAfter = inc.shipments.get(shipBefore.id);
+  return !!shipAfter && shipAfter.status === "rto-received";
+}
 function authorizeLowRolePut(current, incoming, role) {
   const deny = (msg) => msg;
-  if (!!incoming.messagingPaused !== !!current.messagingPaused && role !== "marketer") {
-    return deny("Your role cannot pause or resume customer messaging.");
+  if (!!incoming.messagingPaused !== !!current.messagingPaused) {
+    // Pausing (kill switch) is safe for marketer; resuming is an
+    // owner/manager enable decision (B5).
+    if (incoming.messagingPaused && role !== "marketer")
+      return deny("Your role cannot pause customer messaging.");
+    if (!incoming.messagingPaused)
+      return deny("Only the owner or manager can resume customer messaging.");
   }
   const byId = (list) => new Map((list || []).filter(r => r && r.id != null).map(r => [r.id, r]));
   const cur = {}, inc = {};
@@ -1571,7 +1971,7 @@ function authorizeLowRolePut(current, incoming, role) {
     sales: ["reviews", "feedback", "vendors", "purchaseOrders", "campaigns", "contentPosts", "sitePages", "siteBanners", "staff", "products", "automationRuns"],
     support: ["orders", "shipments", "returns", "ledger", "reviews", "vendors", "purchaseOrders", "campaigns", "contentPosts", "sitePages", "siteBanners", "staff", "products", "automationRuns"],
     warehouse: ["customers", "leads", "chats", "reviews", "feedback", "campaigns", "contentPosts", "sitePages", "siteBanners", "staff", "products", "vendors", "automationRuns", "waitlist"],
-    marketer: ["orders", "shipments", "returns", "ledger", "vendors", "purchaseOrders", "staff", "products", "customers", "chats", "issues", "leads", "customerNotes", "reviews", "feedback", "waitlist"],
+    marketer: ["orders", "shipments", "returns", "ledger", "vendors", "purchaseOrders", "staff", "products", "customers", "chats", "issues", "leads", "customerNotes", "reviews", "feedback", "waitlist", "automationRuns", "messageTemplates", "flows"],
   };
   const newRecs = {};
   for (const k of ALL_COLLECTIONS) {
@@ -1581,17 +1981,12 @@ function authorizeLowRolePut(current, incoming, role) {
       if ((NO_CREATE[role] || []).includes(k)) return deny("Your role cannot create " + k + " records.");
     }
   }
-  // Order transitions must follow the core state machine.
-  const ORDER_MOVES = { new: ["new", "confirmed", "cancelled"], confirmed: ["confirmed", "packed", "cancelled"],
-    packed: ["packed", "shipped", "cancelled"], shipped: ["shipped", "delivered"],
-    delivered: ["delivered"], cancelled: ["cancelled"] };
-  const PAY_MOVES = { pending_cod: ["pending_cod", "collected", "cancelled"],
-    pending: ["pending", "paid", "failed", "cancelled"], failed: ["failed", "paid", "cancelled"],
-    paid: ["paid", "refund_pending"], collected: ["collected"],
-    refund_pending: ["refund_pending", "cancelled"], cancelled: ["cancelled"] };
+  // Order transitions must follow the core state machine
+  // (shared ORDER_MOVES/PAY_MOVES tables above).
   for (const [id, before] of cur.orders) {
     const after = inc.orders.get(id); if (!after) continue;
-    if (!(ORDER_MOVES[before.status] || []).includes(after.status)) {
+    if (!(ORDER_MOVES[before.status] || []).includes(after.status) &&
+        !isRtoReceive(cur, inc, id)) {
       return deny("Order " + id + " cannot move from " + before.status + " to " + after.status + ".");
     }
     if (!(PAY_MOVES[before.paymentStatus] || []).includes(after.paymentStatus)) {
@@ -1649,6 +2044,8 @@ function authorizeLowRolePut(current, incoming, role) {
           !ndrAppended.some(a => a && a.outcome === "address-corrected")) {
         return deny("Delivery address can only change through a logged address fix.");
       }
+      const shapeError = addressShapeError(after);
+      if (shapeError) return deny(shapeError);
     }
   }
   // New orders must look core-created: new status, catalogue prices,
@@ -1713,104 +2110,512 @@ function authorizeLowRolePut(current, incoming, role) {
       return deny("Purchase order " + id + " cannot move from " + before.status + " to " + after.status + ".");
     }
   }
-  // Ledger appends: each must be explained by a validated transition in
-  // this same save, matching product/size/qty exactly.
-  const appendedLedger = (incoming.ledger || []).slice((current.ledger || []).length);
-  {
-    const expected = [];
-    const aggItems = (items) => {
-      const m = {};
-      for (const it of items || []) {
-        const key = it.productId + "|" + String(it.size);
-        m[key] = m[key] || { productId: it.productId, size: it.size, qty: 0 };
-        m[key].qty += it.qty;
-      }
-      return Object.values(m);
-    };
-    const expect = (type, ref, items) => aggItems(items).forEach(it =>
-      expected.push({ type, ref, productId: it.productId, size: String(it.size), qty: it.qty }));
-    for (const o of newRecs.orders) expect("reservation", o.id, o.items);
+  const ledgerError = authorizeLedgerAppends(current, incoming, role);
+  if (ledgerError) return ledgerError;
+  return null;
+}
+/* ---- B1/B3/B5/B6/B10: non-owner diff gate + money replay ----
+   Least-privilege consistent with ROLE_PERMISSIONS (only owner sees
+   finance): staff/sales/warehouse may record COD collection, prepaid
+   capture, paid-order cancellation and (warehouse) return approval —
+   the server replays those transitions against full finance state so
+   no payment/credit record is silently lost, without unmasking
+   finance. Manager (finance/PII-restricted, totals masked) may NOT
+   make money transitions: collect/capture/cancel-paid/return-approve/
+   refund/redeem/day-close/purchase-pay are owner-only for manager
+   until the founder relaxes the manager finance default. Support/
+   marketer/viewer have no money transitions either. */
+const MONEY_ROLES = ["staff", "sales", "warehouse"];
+const APPROVER_ROLES = ["manager"]; // + owner (gate not applied to owner)
+function authorizeNonOwnerPut(current, incoming, role, userName) {
+  const deny = (msg) => msg;
+  const byId = (list) => new Map((list || []).filter(r => r && r.id != null).map(r => [r.id, r]));
+  const cur = {}, inc = {};
+  for (const k of ALL_COLLECTIONS) { cur[k] = byId(current[k]); inc[k] = byId(incoming[k]); }
+  const appendedAudit = (incoming.audit || []).slice((current.audit || []).length);
+  const today = incoming.today || current.today;
+  const isApprover = APPROVER_ROLES.includes(role);
+
+  // Manager ledger: same explained-entry rule as low roles (B6).
+  if (role === "manager") {
+    const ledgerError = authorizeLedgerAppends(current, incoming, role);
+    if (ledgerError) return ledgerError;
+    // Manager address change needs the same logged evidence as low roles.
     for (const [id, before] of cur.orders) {
       const after = inc.orders.get(id); if (!after) continue;
-      if (before.status !== "confirmed" && after.status === "confirmed" && !before.stockReserved && after.stockReserved) {
-        expect("reservation", id, after.items);
-      }
-      if (before.status === "packed" && after.status === "shipped") expect("sale", id, after.items);
-      if (after.status === "cancelled" && before.status !== "cancelled" &&
-          before.stockReserved) {
-        expect("release", id, after.items);
-      }
-      // Legacy unreserved order reserved at pack/dispatch (core fix):
-      // reservation ledger must accompany the transition.
-      if (!before.stockReserved && after.stockReserved &&
-          ((before.status === "confirmed" && after.status === "packed") ||
-           (before.status === "packed" && after.status === "shipped"))) {
-        expect("reservation", id, after.items);
-      }
-    }
-    for (const [id, before] of cur.returns) {
-      const after = inc.returns.get(id); if (!after) continue;
-      if (before.status === "pending_inspection" && after.status === "approved") {
-        expect(after.disposition === "quarantine" ? "return_quarantine" : "return_restock", id, after.items);
-      }
-      const bHold = before.exchangeHold, aHold = after.exchangeHold;
-      if (aHold && aHold.status === "held" && !(bHold && bHold.status === "held")) {
-        expect("reservation", id, [aHold]);
-      }
-      if (bHold && bHold.status === "held" && aHold &&
-          ["released", "expired"].includes(aHold.status)) {
-        expect("release", id, [bHold]);
+      if (before.deliveryAddress !== after.deliveryAddress ||
+          before.deliveryCity !== after.deliveryCity ||
+          before.deliveryPin !== after.deliveryPin) {
+        const bAtt = (before.confirmation && before.confirmation.attempts) || [];
+        const aAtt = (after.confirmation && after.confirmation.attempts) || [];
+        const shipBefore = [...cur.shipments.values()].find(sh => sh.orderId === id);
+        const shipAfter = shipBefore ? inc.shipments.get(shipBefore.id) : null;
+        const ndrAppended = shipAfter
+          ? (shipAfter.ndrLog || []).slice((shipBefore.ndrLog || []).length) : [];
+        if (!aAtt.slice(bAtt.length).some(a => a && a.outcome === "address-fixed") &&
+            !ndrAppended.some(a => a && a.outcome === "address-corrected"))
+          return deny("Delivery address can only change through a logged address fix.");
+        const shapeError = addressShapeError(after);
+        if (shapeError) return deny(shapeError);
       }
     }
-    for (const r of newRecs.returns) {
-      if (r.exchangeHold && r.exchangeHold.status === "held") {
-        expect("reservation", r.id, [r.exchangeHold]);
+  }
+
+  // B1/F1 money-transition role gate, for EVERY non-owner role
+  // (manager included — it previously had no order transition table
+  // and paid -> cancelled slipped past moneyMove, erasing the refund
+  // obligation). Order/payment moves must follow the shared core
+  // tables, and the only paymentStatus changes a non-owner may make
+  // are the explicit list below; everything else (paid -> cancelled,
+  // collected -> anything, refund payout, pending -> failed, ...) is
+  // owner-only. The one non-money payment change is cancelling an
+  // UNPAID order (pending_cod/pending/failed -> cancelled with the
+  // order cancelled, no cash captured) — manager/low-role cancel of
+  // an unpaid order stays legitimate; applied store credit on such
+  // a cancel is restored server-side by replayMoneyTransitions.
+  for (const [id, before] of cur.orders) {
+    const after = inc.orders.get(id); if (!after) continue;
+    if (!(ORDER_MOVES[before.status] || []).includes(after.status) &&
+        !isRtoReceive(cur, inc, id))
+      return deny("Order " + id + " cannot move from " + before.status + " to " + after.status + ".");
+    if (!(PAY_MOVES[before.paymentStatus] || []).includes(after.paymentStatus))
+      return deny("Order " + id + " payment cannot move from " + before.paymentStatus + " to " + after.paymentStatus + ".");
+    if (after.paymentStatus === "collected" && before.paymentStatus !== "collected" && after.status !== "delivered")
+      return deny("COD can be collected only after delivery.");
+    if (after.paymentStatus === "paid" && before.paymentStatus !== "paid" && after.paymentMethod !== "Prepaid")
+      return deny("Only prepaid orders can be marked paid.");
+    if (after.paymentStatus === "refund_pending" && before.paymentStatus !== "refund_pending" && after.status !== "cancelled")
+      return deny("Refund-pending requires a cancelled order.");
+    // Unpaid prepaid cannot advance towards dispatch (core rule).
+    if (before.status !== after.status && after.paymentMethod === "Prepaid" &&
+        after.paymentStatus !== "paid" &&
+        ["confirmed", "packed", "shipped", "delivered"].includes(after.status))
+      return deny("Prepaid payment is not paid for " + id + " — order cannot proceed to dispatch.");
+    if (before.paymentStatus !== after.paymentStatus) {
+      const unpaidCancel =
+        ["pending_cod", "pending", "failed"].includes(before.paymentStatus) &&
+        after.paymentStatus === "cancelled" && after.status === "cancelled";
+      const moneyMove =
+        (before.paymentStatus === "pending_cod" && after.paymentStatus === "collected") ||
+        (["pending", "failed"].includes(before.paymentStatus) && after.paymentStatus === "paid") ||
+        (before.paymentStatus === "paid" && after.paymentStatus === "refund_pending");
+      if (unpaidCancel) {
+        if (role !== "manager" && !MONEY_ROLES.includes(role))
+          return deny("Your role cannot cancel orders. Ask the owner or manager.");
+      } else if (moneyMove) {
+        if (!MONEY_ROLES.includes(role))
+          return deny("Your role cannot record money transitions (COD collection, prepaid capture, paid-order cancellation or refunds). Ask the owner.");
+      } else if (before.paymentStatus === "refund_pending") {
+        return deny("Recording a refund payout is owner-only.");
+      } else {
+        return deny("Order " + id + " payment cannot move from " + before.paymentStatus +
+          " to " + after.paymentStatus + " by your role. Ask the owner.");
       }
     }
-    for (const [id, before] of cur.shipments) {
-      const after = inc.shipments.get(id); if (!after) continue;
-      if (before.status === "rto-initiated" && after.status === "rto-received") {
-        const o = inc.orders.get(after.orderId);
-        if (o) expect("return_restock", id, o.items);
+    if ((after.creditApplied || 0) > (before.creditApplied || 0))
+      return deny("Redeeming store credit is owner-only.");
+  }
+  // New orders/shipments/returns must look core-created for manager
+  // too (low roles already checked in authorizeLowRolePut): no
+  // delivered/collected/approved records minted in one save.
+  for (const o of inc.orders.values()) {
+    if (cur.orders.has(o.id)) continue;
+    if ((o.creditApplied || 0) > 0)
+      return deny("Redeeming store credit is owner-only.");
+    if (o.status !== "new") return deny("New orders must start as new.");
+    if (!["pending_cod", "pending"].includes(o.paymentStatus))
+      return deny("New order payment status is invalid.");
+    if (!cur.customers.has(o.customerId) && !inc.customers.has(o.customerId))
+      return deny("New order customer does not exist.");
+    for (const it of o.items || []) {
+      const prod = cur.products.get(it.productId);
+      const size = prod && (prod.sizes || []).find(z => String(z.size) === String(it.size));
+      const price = size ? (size.price == null ? prod.price : size.price) : null;
+      if (price == null || it.unitPrice !== price)
+        return deny("New order item price does not match the catalogue.");
+    }
+    if (o.deliveryPin != null && o.deliveryPin !== "" &&
+        !/^[1-9]\d{5}$/.test(String(o.deliveryPin).trim()))
+      return deny("New order delivery PIN code is invalid.");
+  }
+  for (const sh of inc.shipments.values()) {
+    if (cur.shipments.has(sh.id)) continue;
+    if (!inc.orders.has(sh.orderId)) return deny("New shipment order does not exist.");
+    if (!["to-pack", "packed"].includes(sh.status))
+      return deny("New shipments must start to-pack/packed.");
+  }
+  // F2: return status may change ONLY as warehouse
+  // pending_inspection -> approved/rejected. Every other non-owner
+  // return-status move (manager rejected -> approved, warehouse
+  // approved -> rejected, ...) is denied.
+  for (const [id, before] of cur.returns) {
+    const after = inc.returns.get(id); if (!after) continue;
+    if (before.status === after.status) continue;
+    if (!(role === "warehouse" && before.status === "pending_inspection" &&
+          ["approved", "rejected"].includes(after.status)))
+      return deny("Only warehouse (or the owner) can decide return inspections, and only from pending inspection.");
+  }
+  for (const r of inc.returns.values()) {
+    if (cur.returns.has(r.id)) continue;
+    const o = inc.orders.get(r.orderId);
+    if (!o || o.status !== "delivered")
+      return deny("Returns are possible only for delivered orders.");
+    if (r.status !== "pending_inspection")
+      return deny("New returns must start pending inspection.");
+    if (r.customerId !== o.customerId)
+      return deny("Return customer does not match the order.");
+  }
+
+  // B3 consent: any change needs a recorded-consent evidence entry in
+  // this save (appended consent_updated/opt_out audit for the record,
+  // restamped to the session user on save), an Admin-OS source and
+  // today's date. Fabricated source/date or a bare flip is rejected.
+  // Legitimate flow: owner/support/staff/sales/manager use the
+  // Record consent / Record opt-out buttons (core recordConsent).
+  const CONSENT_SOURCES = ["Recorded in Admin OS", "Opt-out recorded in Admin OS"];
+  const consentEvidence = (id) => appendedAudit.some(a =>
+    (a.action === "consent_updated" || a.action === "opt_out") && a.ref === id);
+  const consentOfRec = (c) => {
+    const d = (c && c.consentDetail) || {};
+    return { whatsapp: d.whatsapp != null ? !!d.whatsapp : !!(c && c.consent),
+             marketing: d.marketing != null ? !!d.marketing : !!(c && c.consent) };
+  };
+  for (const [id, before] of cur.customers) {
+    const after = inc.customers.get(id); if (!after) continue;
+    if (JSON.stringify(before.consent ?? null) === JSON.stringify(after.consent ?? null) &&
+        JSON.stringify(before.consentDetail ?? null) === JSON.stringify(after.consentDetail ?? null))
+      continue;
+    const d = after.consentDetail || {};
+    if (!consentEvidence(id) || !CONSENT_SOURCES.includes(d.source) || d.date !== today)
+      return deny("Customer consent can only change through the recorded-consent action with source and date evidence.");
+    if (!!after.consent !== consentOfRec(after).marketing)
+      return deny("Customer consent flag does not match consent detail.");
+    // F7: withdrawnDate is server-shaped, never client-fabricated —
+    // core recordConsent sets it to today on withdrawal (preserving
+    // an earlier withdrawal date) and null while marketing is on.
+    const prevWithdrawn = (before.consentDetail || {}).withdrawnDate || null;
+    const expectedWithdrawn = consentOfRec(after).marketing
+      ? null : (prevWithdrawn || today);
+    if ((d.withdrawnDate ?? null) !== expectedWithdrawn)
+      return deny("Consent withdrawn date can only be set by the recorded-consent action.");
+  }
+  for (const c of inc.customers.values()) {
+    if (cur.customers.has(c.id)) continue;
+    const d = c.consentDetail || {};
+    if ((c.consent || d.whatsapp || d.marketing) &&
+        (!consentEvidence(c.id) || !CONSENT_SOURCES.includes(d.source) || d.date !== today))
+      return deny("New customers cannot be created with consent unless it was recorded with source and date evidence.");
+    // F7: a new customer cannot carry a fabricated withdrawnDate.
+    if (d.withdrawnDate != null &&
+        (consentOfRec(c).marketing || d.withdrawnDate !== today ||
+         !consentEvidence(c.id) || !CONSENT_SOURCES.includes(d.source) || d.date !== today))
+      return deny("New customers cannot be created with a fabricated consent withdrawn date.");
+  }
+  const leadConsent = (l) => {
+    const c = l && l.consent;
+    if (c && typeof c === "object") return { whatsapp: !!c.whatsapp, marketing: !!c.marketing, source: c.source, date: c.date, withdrawnDate: c.withdrawnDate ?? null };
+    return { whatsapp: !!c, marketing: !!c, source: null, date: null, withdrawnDate: null };
+  };
+  for (const [id, before] of cur.leads) {
+    const after = inc.leads.get(id); if (!after) continue;
+    if (JSON.stringify(before.consent ?? null) === JSON.stringify(after.consent ?? null)) continue;
+    const a = leadConsent(after);
+    if (!consentEvidence(id) || !CONSENT_SOURCES.includes(a.source) || a.date !== today)
+      return deny("Lead consent can only change through a recorded-consent action with source and date evidence.");
+    // F7: lead withdrawnDate likewise server-shaped (today on
+    // withdrawal, earlier date preserved, null while marketing on).
+    const prevWithdrawn = leadConsent(before).withdrawnDate;
+    const expectedWithdrawn = a.marketing ? null : (prevWithdrawn || today);
+    if (a.withdrawnDate !== expectedWithdrawn && a.withdrawnDate !== null)
+      return deny("Consent withdrawn date can only be set by the recorded-consent action.");
+    if (a.marketing && a.withdrawnDate !== null)
+      return deny("Consent withdrawn date can only be set by the recorded-consent action.");
+  }
+  for (const l of inc.leads.values()) {
+    if (cur.leads.has(l.id)) continue;
+    const a = leadConsent(l);
+    if ((a.whatsapp || a.marketing) &&
+        (!consentEvidence(l.id) ||
+         !["Recorded in Admin OS", "Recorded when the lead was created"].includes(a.source) ||
+         a.date !== today))
+      return deny("New leads cannot be created with consent unless it was recorded with source and date evidence.");
+    if (a.withdrawnDate != null &&
+        (a.marketing || a.withdrawnDate !== today || !consentEvidence(l.id)))
+      return deny("New leads cannot be created with a fabricated consent withdrawn date.");
+  }
+
+  // B10 reviews: only roles with the reviews module (support/marketer/
+  // manager) may moderate, following core moderateReview transitions.
+  const REVIEW_ROLES = ["support", "marketer", "manager"];
+  for (const [id, before] of cur.reviews) {
+    const after = inc.reviews.get(id); if (!after) continue;
+    const changed = ["status", "responseText", "publishedDate", "rejectionReason"]
+      .some(f => JSON.stringify(before[f] ?? null) !== JSON.stringify(after[f] ?? null));
+    if (!changed) continue;
+    if (!REVIEW_ROLES.includes(role))
+      return deny("Your role cannot moderate reviews.");
+    if (before.status !== after.status) {
+      const okMove =
+        (["received", "approved"].includes(before.status) && after.status === "published") ||
+        (["received", "approved"].includes(before.status) && after.status === "rejected" &&
+          String(after.rejectionReason || "").trim()) ||
+        (["published", "responded"].includes(before.status) && after.status === "responded" &&
+          String(after.responseText || "").trim());
+      if (!okMove) return deny("Review " + id + " cannot move from " + before.status + " to " + after.status + ".");
+    }
+  }
+  // B10/F5 chats: a new chat must never contain customer-authored
+  // messages (fabricated customer words/consent); existing-chat
+  // history is append-only for EVERY non-owner role, manager
+  // included (prefix equality — masked history is restored from
+  // server state before this gate, so legitimate saves align), and
+  // appends are staff-only.
+  for (const c of inc.chats.values()) {
+    const before = cur.chats.get(c.id);
+    const msgs = c.messages || [];
+    if (!before) {
+      if (msgs.some(m => !m || m.from !== "staff"))
+        return deny("New chats cannot contain customer-authored messages.");
+      if (c.customerId && !inc.customers.has(c.customerId) && !cur.customers.has(c.customerId))
+        return deny("New chat customer does not exist.");
+    } else {
+      const bm = before.messages || [];
+      if (msgs.length < bm.length ||
+          bm.some((m, i) => JSON.stringify(m) !== JSON.stringify(msgs[i])))
+        return deny("Chat history cannot be rewritten.");
+      if (msgs.slice(bm.length).some(m => !m || m.from !== "staff"))
+        return deny("Appended chat messages must be staff replies.");
+    }
+  }
+
+  // B5 approval model: transitions follow core tables; approve /
+  // schedule / publish / log / enable are owner/manager decisions;
+  // approver identity is the session user, never client-supplied;
+  // audience/results/metrics are server-computed or owner-only.
+  const TRANSITIONS = {
+    campaigns: { draft: ["in-review", "cancelled"], "in-review": ["approved", "draft", "cancelled"],
+      approved: ["scheduled", "cancelled"], scheduled: ["logged", "cancelled"], logged: [], cancelled: [] },
+    contentPosts: { idea: ["draft", "archived"], draft: ["in-review", "archived"],
+      "in-review": ["approved", "draft", "archived"], approved: ["scheduled", "draft", "archived"],
+      scheduled: ["published", "approved", "archived"], published: ["archived"], archived: ["draft"] },
+    sitePages: { draft: ["in-review", "archived"], "in-review": ["approved", "draft", "archived"],
+      approved: ["published-demo", "draft", "archived"], "published-demo": ["draft", "archived"],
+      archived: ["draft"] },
+    siteBanners: { draft: ["active", "archived"], active: ["paused", "archived"],
+      paused: ["active", "archived"], archived: ["draft"] },
+  };
+  const GATED_TO = {
+    campaigns: ["approved", "scheduled", "logged"],
+    contentPosts: ["approved", "scheduled", "published"],
+    sitePages: ["approved", "published-demo"],
+    siteBanners: ["active"],
+  };
+  for (const coll of Object.keys(TRANSITIONS)) {
+    for (const [id, before] of cur[coll]) {
+      const after = inc[coll].get(id); if (!after) continue;
+      if (before.status === after.status) continue;
+      if (!(TRANSITIONS[coll][before.status] || []).includes(after.status))
+        return deny(coll + " " + id + " cannot move from " + before.status + " to " + after.status + ".");
+      if (GATED_TO[coll].includes(after.status) && !isApprover)
+        return deny("Only the owner or manager can approve, schedule or publish " + coll + ".");
+      // Undoing an approval/publication is also an approver decision.
+      if (!isApprover && coll !== "siteBanners" &&
+          ["approved", "scheduled", "published", "published-demo", "logged"].includes(before.status))
+        return deny("Only the owner or manager can change approved/published " + coll + ".");
+      if (coll === "sitePages" && before.kind === "policy" &&
+          ["approved", "published-demo"].includes(after.status))
+        return deny("Policy pages can only be approved/published by the owner.");
+      if (after.status === "approved" && after.approvedBy !== userName)
+        return deny("Approval must be recorded under your own name.");
+      if (coll === "contentPosts" && after.status === "published" && !after.publishedManually)
+        return deny("Content can only be marked published manually (posted outside this system).");
+    }
+    // New records start as unapproved drafts with no fabricated results.
+    for (const r of inc[coll].values()) {
+      if (cur[coll].has(r.id)) continue;
+      if (coll === "campaigns") {
+        if (r.status !== "draft" || r.approvedBy || r.results)
+          return deny("New campaigns must start as unapproved drafts with no results.");
+        // Audience is server-computed from consent, never client-written.
+        const withoutNew = { ...incoming,
+          campaigns: (incoming.campaigns || []).filter(c => c.id !== r.id) };
+        const audience = Core.campaignAudience(withoutNew, r.segmentKey);
+        r.audienceIds = audience.eligible;
+        r.audienceSnapshot = { segmentSize: audience.segmentSize,
+          eligible: audience.eligibleCount, excludedNoConsent: audience.excludedNoConsent,
+          excludedWithdrawn: audience.excludedWithdrawn,
+          excludedFrequency: audience.excludedFrequency };
+      }
+      if (coll === "contentPosts" &&
+          (!["idea", "draft"].includes(r.status) || r.approvedBy || r.approvalDate ||
+           r.publishedDate || r.publishedManually || r.metrics))
+        return deny("New content must start as an unapproved draft with no metrics.");
+      if (coll === "sitePages" && (r.status !== "draft" || r.approvedBy || r.approvalDate))
+        return deny("New site pages must start as unapproved drafts.");
+      if (coll === "siteBanners" && r.status === "active" && !isApprover)
+        return deny("Only the owner or manager can activate banners.");
+    }
+  }
+  for (const [id, before] of cur.campaigns) {
+    const after = inc.campaigns.get(id); if (!after) continue;
+    const audienceChanged = ["audienceIds", "audienceSnapshot", "results"]
+      .some(f => JSON.stringify(before[f] ?? null) !== JSON.stringify(after[f] ?? null));
+    if (audienceChanged) {
+      if (!(before.status === "scheduled" && after.status === "logged" && isApprover))
+        return deny("Campaign audience/results are server-computed when the campaign is logged.");
+      const audience = Core.campaignAudience(incoming, after.segmentKey);
+      after.audienceIds = audience.eligible;
+      after.audienceSnapshot = { segmentSize: audience.segmentSize,
+        eligible: audience.eligibleCount, excludedNoConsent: audience.excludedNoConsent,
+        excludedWithdrawn: audience.excludedWithdrawn,
+        excludedFrequency: audience.excludedFrequency };
+      after.results = { queued: audience.eligibleCount, note: "Would-send log only — nothing was sent." };
+    }
+  }
+  // F3 attribution/schedule immutability: approvedBy/approvalDate may
+  // change ONLY in the approver transition to "approved" in the same
+  // save (approver = manager here, identity = session user, date =
+  // today) — rewriting approvedBy on an already-approved record, or
+  // rescheduling an approved/scheduled/published record, is denied
+  // for non-approvers. scheduledDate stays editable while a record
+  // is still unapproved (draft planning); publishedDate/
+  // publishedManually change only in the approver publish transition.
+  for (const coll of ["campaigns", "contentPosts", "sitePages"]) {
+    for (const [id, before] of cur[coll]) {
+      const after = inc[coll].get(id); if (!after) continue;
+      const approving = isApprover && before.status !== "approved" &&
+        after.status === "approved";
+      if ((before.approvedBy ?? null) !== (after.approvedBy ?? null) &&
+          !(approving && after.approvedBy === userName))
+        return deny(coll + " approvedBy can only be set by the approver when approving.");
+      if ((before.approvalDate ?? null) !== (after.approvalDate ?? null) &&
+          !(approving && after.approvalDate === today))
+        return deny(coll + " approvalDate can only be set by the approver when approving.");
+      if ((before.createdBy ?? null) !== (after.createdBy ?? null))
+        return deny(coll + " createdBy cannot be rewritten.");
+      if ((before.scheduledDate ?? null) !== (after.scheduledDate ?? null) &&
+          !isApprover &&
+          ["approved", "scheduled", "published", "logged"].includes(before.status))
+        return deny("Only the owner or manager can reschedule approved " + coll + ".");
+      if (coll === "contentPosts") {
+        const publishing = isApprover && before.status !== "published" &&
+          after.status === "published";
+        if ((before.publishedDate ?? null) !== (after.publishedDate ?? null) &&
+            !(publishing && after.publishedDate === today))
+          return deny("Content publishedDate can only be set when publishing.");
+        if (!!before.publishedManually !== !!after.publishedManually && !publishing)
+          return deny("Content publishedManually can only be set when publishing.");
+      }
+      if (coll === "sitePages" &&
+          ((before.updatedBy ?? null) !== (after.updatedBy ?? null) ||
+           (before.updatedDate ?? null) !== (after.updatedDate ?? null)) &&
+          !(before.status !== after.status &&
+            after.updatedBy === userName && after.updatedDate === today))
+        return deny("Site page updatedBy/updatedDate can only be set by a page transition.");
+    }
+  }
+  for (const [id, before] of cur.contentPosts) {
+    const after = inc.contentPosts.get(id); if (!after) continue;
+    if (JSON.stringify(before.metrics ?? null) !== JSON.stringify(after.metrics ?? null) ||
+        before.metricsSource !== after.metricsSource)
+      return deny("Content metrics are owner-recorded only (no connected source yet).");
+  }
+  for (const [id, before] of cur.automations) {
+    const after = inc.automations.get(id); if (!after) continue;
+    if (before.status !== "on" && after.status === "on" && !isApprover)
+      return deny("Only the owner or manager can switch automations on.");
+    if (before.lastRunDate !== after.lastRunDate && !isApprover)
+      return deny("Automation run history is recorded by owner/manager checks only.");
+  }
+  return null;
+}
+
+/* B1 server replay: create the finance records a stripped role's
+   legitimate money transition implies, computed from full server
+   state. Runs after authorisation, before validateState. */
+function replayMoneyTransitions(current, incoming, role) {
+  // Manager may cancel an UNPAID order (gate above); if store credit
+  // was applied, the masked client view (creditApplied 0, credits
+  // stripped) cannot restore it — replay that restoration here so
+  // the customer's credit is never silently lost. Manager money
+  // moves themselves remain blocked by the gate.
+  if (!MONEY_ROLES.includes(role) && role !== "manager") return null;
+  const byId = (list) => new Map((list || []).map(r => [r.id, r]));
+  const curOrders = byId(current.orders), curReturns = byId(current.returns);
+  incoming.seq = incoming.seq || {};
+  const nextSeq = (k) => {
+    incoming.seq[k] = Math.max(Number.isInteger(incoming.seq[k]) ? incoming.seq[k] : 0,
+      Number.isInteger(current.seq && current.seq[k]) ? current.seq[k] : 0) + 1;
+    return incoming.seq[k];
+  };
+  const addPayment = (order, method, status, amount) => {
+    const pay = { id: "PAY-" + nextSeq("payment"), orderId: order.id,
+      customerId: order.customerId, amount, method, status,
+      at: incoming.today || current.today };
+    if (order.demo) pay.demo = true;
+    incoming.payments.push(pay);
+    return pay;
+  };
+  for (const after of incoming.orders || []) {
+    const before = curOrders.get(after.id); if (!before) continue;
+    if (before.paymentStatus !== "collected" && after.paymentStatus === "collected") {
+      const due = Math.max(0, before.total - (before.creditApplied || 0));
+      const amt = after.codCollectedAmount;
+      if (!Number.isInteger(amt) || amt < 0 || amt > due)
+        return "COD collected amount must be between Rs 0 and the COD due of Rs " + due + ".";
+      if (amt < due && !String(after.codShortfallReason || "").trim())
+        return "A shortfall reason is required when collecting less than the COD due.";
+      after.codShortfall = due - amt;
+      if (amt > 0 && !(incoming.payments || []).some(p =>
+          p.orderId === after.id && p.method === "COD" && p.status === "collected"))
+        addPayment(after, "COD", "collected", amt);
+    }
+    if (before.paymentStatus !== "paid" && after.paymentStatus === "paid") {
+      const due = Math.max(0, before.total - (before.creditApplied || 0));
+      if (due > 0 && !(incoming.payments || []).some(p =>
+          p.orderId === after.id && p.method === "Prepaid" && p.status === "paid"))
+        addPayment(after, "Prepaid", "paid", due);
+    }
+    if (before.status !== "cancelled" && after.status === "cancelled") {
+      // Restore any store credit applied to the cancelled order.
+      if (Core.restoreCreditForOrder) Core.restoreCreditForOrder(incoming, after);
+      if (before.paymentStatus === "paid" && after.paymentStatus === "refund_pending") {
+        const cash = (incoming.payments || [])
+          .filter(p => p.orderId === after.id && p.method === "Prepaid" && p.status === "paid")
+          .reduce((n, p) => n + p.amount, 0);
+        if (cash > 0 && !(incoming.payments || []).some(p =>
+            p.orderId === after.id && ["refund_pending", "refunded"].includes(p.status)))
+          addPayment(after, "Refund", "refund_pending", cash);
       }
     }
-    for (const [id, before] of cur.purchaseOrders) {
-      const after = inc.purchaseOrders.get(id); if (!after) continue;
-      const added = (after.receivedLines || []).slice((before.receivedLines || []).length)
-        .filter(x => x.qty > 0);
-      if (added.length) expect("receiving", id, added);
-    }
-    // Warehouse manual stock adjustment: core adjustStock pattern only —
-    // manual ref, reason note, matching audit entry in this save, and
-    // outgoing types bounded by current available stock.
-    const appendedAudit = (incoming.audit || []).slice((current.audit || []).length);
-    const manualOk = (e) => {
-      if (role !== "warehouse") return false;
-      if (!["receiving", "damage", "adjustment_in", "adjustment_out", "quarantine", "release_quarantine"].includes(e.type)) return false;
-      if (e.ref !== "manual" || !String(e.note || "").trim()) return false;
-      if (!appendedAudit.some(a => a.action === "stock_" + e.type && a.ref === e.productId)) return false;
-      // Mirror core adjustStock's own cap (100000) server-side so a raw
-      // PUT cannot exceed what the legitimate UI flow can produce;
-      // incoming types (adjustment_in/receiving) are otherwise unbounded.
-      if (!Number.isInteger(e.qty) || e.qty < 1 || e.qty > 100000) return false;
-      const bal = Core.balances(current, e.productId, e.size);
-      if (["damage", "adjustment_out", "quarantine"].includes(e.type) && e.qty > bal.available) return false;
-      if (e.type === "release_quarantine" && e.qty > bal.quarantine) return false;
-      return true;
-    };
-    for (const e of appendedLedger) {
-      const idx = expected.findIndex(x => x.type === e.type && x.ref === e.ref &&
-        x.productId === e.productId && x.size === String(e.size) && x.qty === e.qty);
-      if (idx !== -1) { expected.splice(idx, 1); continue; }
-      if (manualOk(e)) continue;
-      return deny("Stock ledger entry (" + e.type + ") is not explained by a validated action in this save.");
-    }
-    if (expected.length) {
-      return deny("This save is missing the stock ledger entries its transitions require.");
+  }
+  for (const ret of incoming.returns || []) {
+    const before = curReturns.get(ret.id); if (!before) continue;
+    if (before.status !== "pending_inspection") continue;
+    if (ret.status === "rejected") { ret.creditAmount = 0; ret.creditRestoreAmount = 0; continue; }
+    if (ret.status !== "approved") continue;
+    const order = (incoming.orders || []).find(o => o.id === ret.orderId);
+    if (!order) return "Order not found for return " + ret.id + ".";
+    // Recompute from full finance state: the client's stripped view
+    // computed credit from an empty payments list.
+    const cap = Core.returnCreditCap(incoming, order, ret.items);
+    ret.creditAmount = cap.cashCredit;
+    ret.creditRestoreAmount = cap.creditPortion;
+    ret.itemsValue = cap.itemsValue;
+    ret.creditRestored = cap.creditPortion > 0 && Core.restoreCreditForOrder
+      ? Core.restoreCreditForOrder(incoming, order, cap.creditPortion) : 0;
+    if (cap.cashCredit > 0 && !(incoming.credits || []).some(c => c.returnId === ret.id)) {
+      const credit = { id: "CR-" + nextSeq("credit"), amount: cap.cashCredit,
+        balance: cap.cashCredit, redeemedAmount: 0, redemptions: [],
+        expiresAt: null, customerId: ret.customerId, returnId: ret.id,
+        status: "issued", at: incoming.today || current.today };
+      if (ret.demo) credit.demo = true;
+      incoming.credits.push(credit);
     }
   }
   return null;
 }
+
 /* Sync caps (P0-2): append-only history (events/audit/ledger) rides in
    every state payload and would eventually brick admin saves at the
    6 MB body cap. GET returns the most recent slice with an honest
@@ -1926,7 +2731,7 @@ async function handleAdmin(db, req, path, env) {
     if (user.role !== "owner") return fail(req, 403, "Only the owner can view backup snapshots.");
     await ensureBackendSchema(db);
     const rows = await db.prepare(
-      "SELECT id,created_at,created_by,state_version,bytes,sha256 FROM snapshots ORDER BY created_at DESC LIMIT 10").all();
+      "SELECT id,created_at,created_by,state_version,bytes,sha256 FROM snapshots ORDER BY created_at DESC LIMIT 30").all();
     return json(req, 200, { ok: true, snapshots: rows.results });
   }
   if (path.startsWith("/api/admin/snapshot/") && path.endsWith("/export") && req.method === "GET") {
@@ -2008,8 +2813,7 @@ async function handleAdmin(db, req, path, env) {
       // under the safe-default restriction (see ROLE_PERMISSIONS).
       const { state: fullState } = await loadState(db);
       const pii = collectPiiStrings(fullState);
-      const maskPin = (v) => typeof v === "string"
-        ? v.replace(/(?<!\d)[1-9]\d{5}(?!\d)/g, "[masked]") : v;
+      const maskPin = maskPinText;
       records = scrubPii(records, pii).map(rec => {
         if (!rec || typeof rec !== "object") return rec;
         const out = { ...rec };
@@ -2072,8 +2876,13 @@ async function handleAdmin(db, req, path, env) {
       if (b.version !== version)
         return json(req, 409, { ok: false, error: "state_conflict", version });
       // Server-owned collections: analytics events are append-only and are
-      // never deleted/rewritten by an admin save.
+      // never deleted/rewritten by an admin save. backupLog likewise
+      // (lane B): client appends/fabrications, rewrites and deletions
+      // are stripped to current server history for EVERY role incl.
+      // owner — only server snapshot/export/cron flows write verified
+      // entries. Strip (not reject) so capped/legacy saves never brick.
       incoming.events = current.events;
+      incoming.backupLog = current.backupLog;
       // Capped-sync reconstruction: a client that loaded a truncated
       // audit/ledger slice saves slice+appends; restore full history so
       // the save cannot delete the truncated prefix.
@@ -2087,8 +2896,7 @@ async function handleAdmin(db, req, path, env) {
       let auditCurrentKey = auditKey;
       if ((user.role === "manager" || user.role === "warehouse" || user.role === "marketer") &&
           Array.isArray(incoming.audit) && Array.isArray(current.audit) && current.audit.length) {
-        const maskPin = (v) => typeof v === "string"
-          ? v.replace(/(?<!\d)[1-9]\d{5}(?!\d)/g, "[masked]") : v;
+        const maskPin = maskPinText;
         // Only the suffix the client could have carried needs masking.
         const start = Math.max(0, current.audit.length - incoming.audit.length);
         const maskedSuffix = scrubPii(current.audit.slice(start), collectPiiStrings(current))
@@ -2104,7 +2912,9 @@ async function handleAdmin(db, req, path, env) {
         () => capStateForSync(current).state.automationRuns.length);
       if (incoming.automationRuns === null)
         return fail(req, 403, "Automation run history cannot be deleted or reordered from a capped save. Reload the workspace and try again; no data was changed.");
-      for (const k of STRIPPED[user.role] || []) incoming[k] = current[k];
+      // Clone stripped finance: server money replay (B1) appends to
+      // incoming finance and must never mutate the current snapshot.
+      for (const k of STRIPPED[user.role] || []) incoming[k] = clone(current[k]);
       if (user.role === "warehouse" || user.role === "marketer" || user.role === "manager") {
         // Manager/warehouse/marketer GET payload is PII-masked/scrubbed; restore
         // masked data server-side so a legitimate save neither wipes PII
@@ -2115,7 +2925,7 @@ async function handleAdmin(db, req, path, env) {
           // reads / Copilot draft proposals are authorised by the
           // settings-diff gate below (festival + store settings stay
           // protected there).
-          if (k !== "backupLog" && k !== "settings") incoming[k] = current[k];
+          if (k !== "settings") incoming[k] = current[k];
         }
         if (Array.isArray(incoming.audit) && incoming.audit.length >= current.audit.length) {
           incoming.audit = [...current.audit, ...incoming.audit.slice(current.audit.length)];
@@ -2146,7 +2956,20 @@ async function handleAdmin(db, req, path, env) {
             return out;
           });
         }
-        restore("orders", ["customerName", "customerPhone", "deliveryAddress", "deliveryCity", "deliveryPin", "note", "items"]);
+        restore("orders", ["customerName", "customerPhone", "note", "items"]);
+        // B2: delivery address/city/PIN are FIELD_ALLOW for masked
+        // roles — restore only the masked blank, never overwrite a
+        // real correction (authorisation still demands logged
+        // address-fix evidence for any change).
+        incoming.orders = (incoming.orders || []).map(r => {
+          const c = (current.orders || []).find(x => x.id === r.id);
+          if (!c) return r;
+          const out = { ...r };
+          for (const f of ["deliveryAddress", "deliveryCity", "deliveryPin"]) {
+            if (!out[f] || String(out[f]).includes("[masked]")) out[f] = c[f];
+          }
+          return out;
+        });
         restore("returns", ["note", "items", "creditAmount", "creditRestoreAmount"]);
         restore("vendors", ["phone", "email"]);
         restore("customerNotes", ["text"]);
@@ -2202,7 +3025,7 @@ async function handleAdmin(db, req, path, env) {
         if (settingsError) return fail(req, 403, settingsError);
       }
       for (const key of PROTECTED[user.role] || []) {
-        if (key === "backupLog" || key === "settings") continue; // append-only / settings-diff checks
+        if (key === "settings") continue; // settings-diff check above; backupLog already stripped to current
 
         if (JSON.stringify(incoming[key] ?? null) !== JSON.stringify(current[key] ?? null))
           return fail(req, 403, "Your role (" + user.role + ") cannot change " + key + ".");
@@ -2210,8 +3033,10 @@ async function handleAdmin(db, req, path, env) {
       const prefixOk = (a, bb) => Array.isArray(a) && a.length >= bb.length &&
         bb.every((r, i) => JSON.stringify(r) === JSON.stringify(a[i]));
       // Append-only history is server-enforced for EVERY role, owner
-      // included (P1): audit/ledger/backupLog entries can never be
-      // rewritten or deleted via PUT. Restoring an older export (its
+      // included (P1): audit/ledger entries can never be rewritten or
+      // deleted via PUT (backupLog is already stripped to current
+      // above; it stays in this loop as defence-in-depth). Restoring
+      // an older export (its
       // history is a strict prefix of current) retains current history
       // instead of rolling it back; a divergent history is refused.
       // Server-side flows that legitimately prune (reset-demo) do not
@@ -2255,6 +3080,12 @@ async function handleAdmin(db, req, path, env) {
         const authError = authorizeLowRolePut(current, incoming, user.role);
         if (authError) return fail(req, 403, authError);
       }
+      if (user.role !== "owner") {
+        const gateError = authorizeNonOwnerPut(current, incoming, user.role, user.name);
+        if (gateError) return fail(req, 403, gateError);
+        const replayError = replayMoneyTransitions(current, incoming, user.role);
+        if (replayError) return fail(req, 422, replayError);
+      }
       // Seq merge: counters never go backwards (events/orders may have
       // advanced them since this client loaded).
       incoming.seq = incoming.seq || {};
@@ -2297,6 +3128,13 @@ async function handleAdmin(db, req, path, env) {
       // Pre-reset snapshot: if this fails, the reset does not proceed.
       const snapshot = await createSnapshot(db, user.name, lockToken);
       const purged = Core.purgeDemo(current);
+      // The pre-reset snapshot just wrote a verified backupLog entry
+      // (after `current` was loaded); carry it into the purged state
+      // or the save diff would delete it. Verified/legacy non-demo
+      // entries are already kept by purgeDemo.
+      if (snapshot.backupEntry &&
+          !(purged.backupLog || []).some(b => b.id === snapshot.backupEntry.id))
+        purged.backupLog = [...(purged.backupLog || []), snapshot.backupEntry];
       purged.today = istToday();
       purged.currentActor = user.name;
       purged.audit = [...(purged.audit || []),
@@ -2320,13 +3158,18 @@ async function handleAdmin(db, req, path, env) {
       const { state, version } = await loadState(db);
       const current = clone(state);
       state.audit = [...(state.audit || []), { at: istToday(), actor: user.name, action: "export_generated", ref: "workspace", detail: "Full server export by " + user.name }];
+      // Server-originated verified backupLog entry (lane B), saved
+      // atomically with the audit row; reverted with it on conflict.
+      state.backupLog = [...(state.backupLog || []),
+        serverBackupEntry("export", "json", user.name)];
       let auditRecorded = true;
       try {
-        await saveStateAtomic(db, state, { only: ["audit"], current, expectedVersion: version, lockToken });
+        await saveStateAtomic(db, state, { only: ["audit", "backupLog"], current, expectedVersion: version, lockToken });
       } catch (e) {
         if (e.code !== "state_conflict") throw e;
         auditRecorded = false;
         state.audit = current.audit;
+        state.backupLog = current.backupLog;
       }
       return json(req, 200, { ok: true, exportedAt: nowIso(), exportedBy: user.name, auditRecorded, state });
     });

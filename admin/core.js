@@ -3507,14 +3507,20 @@
     { key: 'manager', label: 'Manager', permissions: allPermissions().filter(function (p) {
         return ['view.finance', 'view.backup', 'view.staff', 'view.integrations',
           'finance.expense', 'customers.export', 'data.export', 'data.restore',
-          'staff.manage', 'integrations.manage'].indexOf(p) === -1; }) },
+          'staff.manage', 'integrations.manage',
+          /* B1/B4: money decisions + store settings are owner-only
+             under the finance-restricted safe default. Manager keeps
+             marketing/content approval (approver, not creator). */
+          'returns.decide', 'settings.edit'].indexOf(p) === -1; }) },
     { key: 'sales', label: 'Sales', permissions: viewPerms(['action', 'copilot', 'tasks', 'orders', 'shipping', 'returns', 'leads', 'inbox', 'support', 'customers', 'inventory', 'products'])
         .concat(['orders.transition']) },
     { key: 'support', label: 'Support', permissions: viewPerms(['action', 'copilot', 'tasks', 'orders', 'returns', 'inbox', 'support', 'customers', 'reviews']) },
     { key: 'warehouse', label: 'Warehouse', permissions: viewPerms(['action', 'copilot', 'tasks', 'orders', 'shipping', 'returns', 'inventory', 'products', 'purchases'])
         .concat(['orders.transition', 'returns.decide', 'stock.adjust', 'shipping.transition', 'purchases.receive']) },
-    { key: 'marketer', label: 'Marketer', permissions: viewPerms(['action', 'copilot', 'tasks', 'leads', 'customers', 'reviews', 'outreach', 'intelligence', 'socials', 'sitecontent', 'automations', 'products'])
-        .concat(['marketing.send-approve']) },
+    /* B5: marketer creates drafts and sends them for review; approval,
+       scheduling/logging and publishing are owner/manager decisions
+       (no self-approval). */
+    { key: 'marketer', label: 'Marketer', permissions: viewPerms(['action', 'copilot', 'tasks', 'leads', 'customers', 'reviews', 'outreach', 'intelligence', 'socials', 'sitecontent', 'automations', 'products']) },
     { key: 'staff', label: 'Staff', permissions: viewPerms(['action', 'copilot', 'tasks', 'orders', 'shipping', 'returns', 'leads', 'inbox', 'support', 'customers', 'inventory', 'products']).concat(['orders.transition']) },
     { key: 'viewer', label: 'Viewer', permissions: viewPerms(['action', 'copilot', 'tasks', 'orders', 'shipping', 'customers', 'intelligence', 'inventory', 'products', 'health']) }
   ];
@@ -4139,8 +4145,12 @@
   }
   function exportJson(state) { return JSON.stringify(state, null, 2); }
   function recordExport(state, kind) {
+    // Client-recorded only: explicitly unverified. The server owns
+    // backupLog and strips client entries on save; verified entries
+    // are written only by server snapshot/export/cron flows.
     var entry = { id: 'BACKUP-' + (++state.seq.backup), kind: 'export', format: kind,
-      date: state.today, actor: state.currentActor || 'Admin' };
+      date: state.today, actor: state.currentActor || 'Admin',
+      verified: false, source: 'client' };
     state.backupLog.push(entry);
     audit(state, 'export_generated', entry.id,
       'Export file generated (' + kind + ') — save it somewhere safe; no server backup was taken');
@@ -4158,7 +4168,8 @@
   }
   function recordRestore(state) {
     var entry = { id: 'BACKUP-' + (++state.seq.backup), kind: 'restore', format: 'json',
-      date: state.today, actor: state.currentActor || 'Admin' };
+      date: state.today, actor: state.currentActor || 'Admin',
+      verified: false, source: 'client' };
     state.backupLog.push(entry);
     audit(state, 'restore_completed', entry.id,
       'Workspace restored from an imported file after validation (demo browser storage)');
@@ -4168,10 +4179,23 @@
     var log = state.backupLog || [];
     var exports = log.filter(function (b) { return b.kind === 'export'; });
     var restores = log.filter(function (b) { return b.kind === 'restore'; });
-    var lastExport = exports.length ? exports[exports.length - 1] : null;
+    // Verified = server-originated (snapshot/export/cron). Legacy
+    // client-recorded entries have no verified flag and are presented
+    // as unverified. Overdue counts ONLY verified exports once any
+    // verified entry exists, so a legacy/client entry can no longer
+    // suppress the signal; until the first verified entry exists,
+    // legacy entries still count, to avoid a false overdue alarm on
+    // day one (Phase 2 lane B decision).
+    var verifiedExports = exports.filter(function (b) { return b.verified === true; });
+    var counted = verifiedExports.length ? verifiedExports : exports;
+    var lastExport = counted.length ? counted[counted.length - 1] : null;
     var days = lastExport ? daysBetween(lastExport.date, state.today) : null;
     return { total: log.length, exports: exports.length, restores: restores.length,
-      lastExport: lastExport, lastRestore: restores.length ? restores[restores.length - 1] : null,
+      verifiedExports: verifiedExports.length,
+      unverifiedEntries: log.filter(function (b) { return b.verified !== true; }).length,
+      lastExport: lastExport,
+      lastExportVerified: !!(lastExport && lastExport.verified === true),
+      lastRestore: restores.length ? restores[restores.length - 1] : null,
       daysSinceExport: days, exportOverdue: !lastExport || (days !== null && days > 30) };
   }
 
@@ -4719,9 +4743,10 @@
   }
 
   /* Server role gate for settings diffs (whole-state PUT). Owner: any.
-     Manager: any except deciding/deleting Copilot drafts. Low roles:
-     only own saved views, own notification reads, and appending own
-     new Copilot drafts. Returns an error string or null. */
+     Every non-owner (manager included, B4): only own saved views, own
+     notification reads, and appending own new unapproved Copilot
+     drafts. Store settings (exchange/COD threshold/festival/contact)
+     and draft decisions are owner-only. Returns error string or null. */
   function authorizeSettingsDiff(current, incoming, role, userName) {
     var cur = current || {}, inc = incoming || {};
     if (role === 'owner') return null;
@@ -4740,11 +4765,10 @@
           before.decidedAt !== after.decidedAt) {
         return 'Only the owner can approve or reject Copilot drafts.';
       }
-      if (role !== 'manager' && JSON.stringify(before) !== JSON.stringify(after)) {
+      if (JSON.stringify(before) !== JSON.stringify(after)) {
         return 'Your role cannot change existing Copilot drafts.';
       }
     }
-    if (role === 'manager') return null;
     var allowedKeys = { savedViews: true, notificationReads: true, copilotDrafts: true };
     var keys = {};
     Object.keys(cur).forEach(function (k) { keys[k] = true; });
@@ -4792,7 +4816,7 @@
     for (var d = 0; d < incDraftIds.length; d++) {
       var nd = incDrafts[incDraftIds[d]];
       if (!curDrafts[incDraftIds[d]] &&
-          (nd.status !== 'draft' || nd.createdBy !== userName || nd.decidedBy)) {
+          (nd.status !== 'draft' || nd.createdBy !== userName || nd.decidedBy || nd.decidedAt)) {
         return 'New Copilot drafts must start as your own unapproved draft.';
       }
     }
@@ -5138,6 +5162,18 @@
       if (o.paymentStatus === 'refund_pending' && refunds !== cashIn) {
         bad('order ' + o.id + ' refund pending does not equal cash paid');
       }
+      // F1: a cancelled order that took cash must carry refund
+      // records for the full cash amount (refund_pending or
+      // refunded). cancelled + paymentStatus 'cancelled' with a paid
+      // payment and no refund record is a silently erased refund
+      // obligation — invalid state for every role, owner included.
+      // (Legitimate refund payout ends cancelled/cancelled WITH the
+      // refunded record, so refunds === cashIn there.)
+      if ((o.status === 'cancelled' || o.paymentStatus === 'cancelled') &&
+          cashIn > 0 && refunds !== cashIn) {
+        bad('order ' + o.id + ' cancelled with cash paid Rs ' + cashIn +
+          ' but refunds Rs ' + refunds + ' — refund obligation missing');
+      }
     });
     var returnByIdV = {};
     s.returns.forEach(function (r) { returnByIdV[r.id] = r; });
@@ -5200,6 +5236,20 @@
       if (r.status === 'approved') {
         if (approvedReturnOrders[r.orderId]) bad('duplicate approved return for order ' + r.orderId);
         approvedReturnOrders[r.orderId] = true;
+        // B1: an approved return promising store credit must actually
+        // have that credit record, for the full promised amount —
+        // never a silent credit-less approval.
+        if (r.creditAmount > 0) {
+          var matchingCredit = null;
+          s.credits.forEach(function (c) { if (c.returnId === r.id) matchingCredit = c; });
+          if (!matchingCredit) {
+            bad('approved return ' + r.id + ' has creditAmount Rs ' + r.creditAmount +
+              ' but no store credit record');
+          } else if (matchingCredit.amount !== r.creditAmount) {
+            bad('approved return ' + r.id + ' credit record Rs ' + matchingCredit.amount +
+              ' does not equal creditAmount Rs ' + r.creditAmount);
+          }
+        }
       }
     });
     var balMapV = ledgerBalances(s);

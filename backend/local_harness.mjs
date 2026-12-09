@@ -32,9 +32,11 @@ const DB = {
       sqlite.prepare("UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='stateVersion'").run();
     }
     sqlite.exec("BEGIN");
+    const results = [];
     try {
       for (const s of stmts) {
-        sqlite.prepare(s._sql).run(...s._params);
+        const r = sqlite.prepare(s._sql).run(...s._params);
+        results.push({ success: true, meta: { changes: r.changes } });
         if (globalThis.__batchFault === "throw") {
           globalThis.__batchFault = null;
           throw new Error("injected mid-batch failure");
@@ -43,7 +45,7 @@ const DB = {
       sqlite.exec("COMMIT");
     }
     catch (e) { sqlite.exec("ROLLBACK"); throw e; }
-    return stmts.map(() => ({ success: true }));
+    return results;
   },
 };
 
@@ -331,7 +333,7 @@ check("viewer PUT read-only 403", r.status === 403);
       const st = JSON.parse(JSON.stringify(gr.body.state));
       st.seq.ledger = 100000;
       st.ledger.push({ id: "LED-100000", at: st.today, type: "adjustment_in", productId: prod.id, size: size.size, qty: 1, ref: "manual", note: "Count correction" });
-      st.audit.push({ at: st.today, actor: "Warehouse One", action: "stock_adjustment_in", ref: prod.id, detail: "Count correction" });
+      st.audit.push({ at: st.today, actor: "Warehouse One", action: "stock_adjustment_in", ref: prod.id, detail: prod.name + " size " + size.size + " qty 1 — Count correction" });
       const pr2 = await call("PUT", "/api/admin/state", { state: st, version: gr.body.version }, { Authorization: "Bearer " + warehouseToken });
       check("veto V4 legitimate warehouse adjustment accepted", pr2.status === 200, JSON.stringify(pr2.body).slice(0, 160));
       const orr = await call("GET", "/api/admin/state", null, { Authorization: "Bearer " + token });
@@ -375,7 +377,7 @@ check("viewer PUT read-only 403", r.status === 403);
       const capSt = JSON.parse(JSON.stringify(gr.body.state));
       capSt.seq.ledger = 200000;
       capSt.ledger.push({ id: "LED-200000", at: capSt.today, type: "adjustment_in", productId: prod.id, size: size.size, qty: 100001, ref: "manual", note: "Count correction" });
-      capSt.audit.push({ at: capSt.today, actor: "Warehouse One", action: "stock_adjustment_in", ref: prod.id, detail: "Count correction" });
+      capSt.audit.push({ at: capSt.today, actor: "Warehouse One", action: "stock_adjustment_in", ref: prod.id, detail: prod.name + " size " + size.size + " qty 100001 — Count correction" });
       pr = await call("PUT", "/api/admin/state", { state: capSt, version: gr.body.version }, { Authorization: "Bearer " + warehouseToken });
       check("v3-residual warehouse adjustment_in qty 100001 rejected (core cap)", pr.status === 403, pr.status + " " + (pr.body.error || ""));
     }
@@ -1693,9 +1695,1093 @@ check("viewer PUT read-only 403", r.status === 403);
       e1.body.accepted === 1 && e2.body.accepted === 0 && e3.body.accepted === 1,
       JSON.stringify([e1.body.accepted, e2.body.accepted, e3.body.accepted]));
     const dupRows = sqlite.prepare(
-      "SELECT COUNT(*) n FROM analytics_events WHERE dedup_key='S-p0-dedup|view_item|7'").get().n;
-    check("P0 events dedup unique index holds one row", dupRows === 1, "rows=" + dupRows);
+      "SELECT COUNT(*) n FROM analytics_events WHERE session_id='S-p0-dedup' AND dedup_key LIKE 'v2:%'").get().n;
+    check("P0 events dedup v2 keys, replay inserted nothing (2 rows)", dupRows === 2, "rows=" + dupRows);
   }
+  // Phase 2 lane C: analytics dedup v2 regressions.
+  {
+    const post = (events) => call("POST", "/api/events", { events });
+    const rowsFor = (sid) => sqlite.prepare(
+      "SELECT COUNT(*) n FROM analytics_events WHERE session_id=?").get(sid).n;
+    // Clamp collision: seq >100000 distinct, stored unclamped, replay deduped.
+    let a = await post([{ type: "product_view", sessionId: "S-c-clamp", productId: prod.id, seq: 100001 }]);
+    let b = await post([{ type: "product_view", sessionId: "S-c-clamp", productId: prod.id, seq: 200000 }]);
+    let c = await post([{ type: "product_view", sessionId: "S-c-clamp", productId: prod.id, seq: 100001 }]);
+    const clampSeqs = sqlite.prepare(
+      "SELECT data FROM analytics_events WHERE session_id='S-c-clamp'").all()
+      .map(r => JSON.parse(r.data).clientSeq).sort((x, y) => x - y);
+    check("laneC seq 100001 vs 200000 both accepted, replay 0, clientSeq unclamped",
+      a.body.accepted === 1 && b.body.accepted === 1 && c.body.accepted === 0
+      && JSON.stringify(clampSeqs) === "[100001,200000]",
+      JSON.stringify([a.body.accepted, b.body.accepted, c.body.accepted, clampSeqs]));
+    // Negative seqs distinct (old clamp collapsed them to 0).
+    a = await post([{ type: "page_view", sessionId: "S-c-neg", path: "/n", seq: -1 }]);
+    b = await post([{ type: "page_view", sessionId: "S-c-neg", path: "/n", seq: -2 }]);
+    c = await post([{ type: "page_view", sessionId: "S-c-neg", path: "/n", seq: -1 }]);
+    check("laneC negative seqs distinct, replay 0",
+      a.body.accepted === 1 && b.body.accepted === 1 && c.body.accepted === 0,
+      JSON.stringify([a.body.accepted, b.body.accepted, c.body.accepted]));
+    // No-seq/no-identity: exact same-day replay deduped, different path counted,
+    // duplicate inside one batch counted once.
+    const noseq = { type: "page_view", sessionId: "S-c-noseq", path: "/a" };
+    a = await post([noseq]); b = await post([noseq]);
+    c = await post([{ ...noseq, path: "/b" }]);
+    let d = await post([{ ...noseq, path: "/c" }, { ...noseq, path: "/c" }]);
+    check("laneC no-seq replay 0, different path 1, in-batch duplicate once",
+      a.body.accepted === 1 && b.body.accepted === 0 && c.body.accepted === 1
+      && d.body.accepted === 1 && rowsFor("S-c-noseq") === 3,
+      JSON.stringify([a.body.accepted, b.body.accepted, c.body.accepted, d.body.accepted, rowsFor("S-c-noseq")]));
+    // Same seq, different product: distinct, not discarded (content in hash).
+    const otherProd = sqlite.prepare("SELECT id FROM products WHERE id<>? LIMIT 1").get(prod.id).id;
+    a = await post([
+      { type: "product_view", sessionId: "S-c-collide", productId: prod.id, seq: 5 },
+      { type: "product_view", sessionId: "S-c-collide", productId: otherProd, seq: 5 },
+    ]);
+    b = await post([{ type: "product_view", sessionId: "S-c-collide", productId: prod.id, seq: 5 }]);
+    check("laneC same seq different product both accepted, exact replay 0",
+      a.body.accepted === 2 && b.body.accepted === 0 && rowsFor("S-c-collide") === 2,
+      JSON.stringify([a.body.accepted, b.body.accepted, rowsFor("S-c-collide")]));
+    // Same seq+content, different client ts (seq reset / repeat): distinct.
+    a = await post([{ type: "page_view", sessionId: "S-c-ts", path: "/t", seq: 1, ts: 1765000000000 }]);
+    b = await post([{ type: "page_view", sessionId: "S-c-ts", path: "/t", seq: 1, ts: 1765000060000 }]);
+    c = await post([{ type: "page_view", sessionId: "S-c-ts", path: "/t", seq: 1, ts: 1765000000000 }]);
+    check("laneC same seq+content different ts both accepted, exact replay 0",
+      a.body.accepted === 1 && b.body.accepted === 1 && c.body.accepted === 0,
+      JSON.stringify([a.body.accepted, b.body.accepted, c.body.accepted]));
+    // eventId identity: replay 0; same eventId different content accepted.
+    a = await post([{ type: "page_view", sessionId: "S-c-eid", path: "/e", eventId: "ev-1" }]);
+    b = await post([{ type: "page_view", sessionId: "S-c-eid", path: "/e", eventId: "ev-1" }]);
+    c = await post([{ type: "page_view", sessionId: "S-c-eid", path: "/e2", eventId: "ev-1" }]);
+    d = await post([{ type: "page_view", sessionId: "S-c-eid", path: "/e", clientEventId: "ev-2" }]);
+    check("laneC eventId replay 0, same eventId different content 1, new eventId 1",
+      a.body.accepted === 1 && b.body.accepted === 0 && c.body.accepted === 1 && d.body.accepted === 1,
+      JSON.stringify([a.body.accepted, b.body.accepted, c.body.accepted, d.body.accepted]));
+    // Invalid eventId / non-safe seq = absent identity (event still accepted,
+    // exact replay deduped as no-identity, no clamped clientSeq stored).
+    a = await post([{ type: "page_view", sessionId: "S-c-badid", path: "/x", eventId: "bad id!" }]);
+    b = await post([{ type: "page_view", sessionId: "S-c-badid", path: "/x", eventId: "bad id!" }]);
+    c = await post([{ type: "page_view", sessionId: "S-c-unsafe", path: "/u", seq: 9007199254740992 }]);
+    d = await post([{ type: "page_view", sessionId: "S-c-unsafe", path: "/u", seq: 9007199254740992 }]);
+    const unsafeRec = JSON.parse(sqlite.prepare(
+      "SELECT data FROM analytics_events WHERE session_id='S-c-unsafe'").get().data);
+    const longId = "a".repeat(81);
+    const e1 = await post([{ type: "page_view", sessionId: "S-c-longid", path: "/y", eventId: longId }]);
+    const e2 = await post([{ type: "page_view", sessionId: "S-c-longid", path: "/y", eventId: longId }]);
+    check("laneC invalid/over-long eventId/non-safe seq absent identity, replay 0, no clientSeq",
+      a.body.accepted === 1 && b.body.accepted === 0 && c.body.accepted === 1
+      && d.body.accepted === 0 && !("clientSeq" in unsafeRec)
+      && e1.body.accepted === 1 && e2.body.accepted === 0,
+      JSON.stringify([a.body.accepted, b.body.accepted, c.body.accepted, d.body.accepted, e1.body.accepted, e2.body.accepted]));
+    // Legacy compat: pre-v2 row blocks exact replay, not distinct content;
+    // legacy clamped key blocks replay of a >100000 seq with same content.
+    const legacyRec = (id, sid, path, clientSeq) => JSON.stringify({
+      id, date: "2026-12-09", sessionId: sid, type: "view_item", source: "direct",
+      medium: "", device: "mobile", path, productId: prod.id, clientSeq });
+    sqlite.prepare("INSERT INTO analytics_events(id,demo,type,date,session_id,source,product_id,data,updated_at,dedup_key) VALUES(?,0,'view_item','2026-12-09',?,'direct',?,?,?,?)")
+      .run("EVT-legacy-c1", "S-c-legacy", prod.id,
+        legacyRec("EVT-legacy-c1", "S-c-legacy", "/legacy", 7),
+        "2026-12-09T00:00:00.000Z", "S-c-legacy|view_item|7");
+    sqlite.prepare("INSERT INTO analytics_events(id,demo,type,date,session_id,source,product_id,data,updated_at,dedup_key) VALUES(?,0,'view_item','2026-12-09',?,'direct',?,?,?,?)")
+      .run("EVT-legacy-c2", "S-c-legacy2", prod.id,
+        legacyRec("EVT-legacy-c2", "S-c-legacy2", "/legacy-clamp", 100000),
+        "2026-12-09T00:00:00.000Z", "S-c-legacy2|view_item|100000");
+    a = await post([{ type: "product_view", sessionId: "S-c-legacy", productId: prod.id, path: "/legacy", seq: 7 }]);
+    b = await post([{ type: "product_view", sessionId: "S-c-legacy", productId: prod.id, path: "/other", seq: 7 }]);
+    c = await post([{ type: "product_view", sessionId: "S-c-legacy2", productId: prod.id, path: "/legacy-clamp", seq: 200000 }]);
+    d = await post([{ type: "product_view", sessionId: "S-c-legacy2", productId: prod.id, path: "/new", seq: 200001 }]);
+    check("laneC legacy row blocks exact/clamped replay, distinct content accepted",
+      a.body.accepted === 0 && b.body.accepted === 1 && c.body.accepted === 0 && d.body.accepted === 1,
+      JSON.stringify([a.body.accepted, b.body.accepted, c.body.accepted, d.body.accepted]));
+    // Concurrent identical batches: one batch worth accepted, one row per key.
+    const conc = { events: [
+      { type: "page_view", sessionId: "S-c-conc", path: "/1", seq: 1, ts: 1765000000000 },
+      { type: "page_view", sessionId: "S-c-conc", path: "/2", seq: 2, ts: 1765000001000 },
+    ] };
+    const [r1, r2] = await Promise.all([
+      call("POST", "/api/events", conc), call("POST", "/api/events", conc)]);
+    check("laneC concurrent identical batches accepted once total",
+      r1.body.accepted + r2.body.accepted === 2 && rowsFor("S-c-conc") === 2,
+      JSON.stringify([r1.body.accepted, r2.body.accepted, rowsFor("S-c-conc")]));
+    // Accepted overcount: EVT-id conflict (ON CONFLICT DO NOTHING) counts 0.
+    const seqNow = JSON.parse(sqlite.prepare(
+      "SELECT value FROM meta WHERE key='seq'").get().value);
+    const blockerId = "EVT-" + ((seqNow.event || 0) + 1);
+    sqlite.prepare("INSERT INTO analytics_events(id,demo,type,date,session_id,source,product_id,data,updated_at,dedup_key) VALUES(?,0,'session_start','2026-12-09','S-c-blocker','direct',NULL,?,?,NULL)")
+      .run(blockerId, JSON.stringify({ id: blockerId, date: "2026-12-09",
+        sessionId: "S-c-blocker", type: "session_start", source: "direct",
+        medium: "", device: "mobile", path: "/blocker" }),
+        "2026-12-09T00:00:00.000Z");
+    a = await post([{ type: "page_view", sessionId: "S-c-overcount", path: "/o", seq: 1 }]);
+    b = await post([{ type: "page_view", sessionId: "S-c-overcount", path: "/o", seq: 2 }]);
+    sqlite.prepare("DELETE FROM analytics_events WHERE id=?").run(blockerId);
+    check("laneC accepted counts inserted rows only (EVT conflict 0, next 1)",
+      a.body.accepted === 0 && b.body.accepted === 1 && rowsFor("S-c-overcount") === 1,
+      JSON.stringify([a.body.accepted, b.body.accepted, rowsFor("S-c-overcount")]));
+  }
+}
+
+// --- Phase 2 Lane 3 D+E: webhook timeout, Turnstile hardening (mocks) ---
+{
+  const ordBody3 = phone => ({ customer: { name: "Lane3 DE", phone, city: "Jaipur",
+    address: "Test address", pin: "302018" },
+    items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" });
+  const ordersFor3 = phone => sqlite.prepare(
+    "SELECT COUNT(*) n FROM orders WHERE data LIKE ?").get("%" + phone + "%").n;
+  const pinnedEnv = { TURNSTILE_SECRET_KEY: "test-secret",
+    TURNSTILE_EXPECTED_HOSTNAME: "shop.example.test, vaanijyam.pages.dev",
+    TURNSTILE_EXPECTED_ACTION: "checkout" };
+  const freshTs = () => new Date().toISOString();
+  let svMode = "match";
+  const fetchBefore3 = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("siteverify")) {
+      if (svMode === "hang") return new Promise(() => {}); // ignores abort signal
+      if (svMode === "malformed")
+        return { ok: true, status: 200, json: async () => { throw new Error("bad json"); } };
+      const base = { success: true, hostname: "vaanijyam.pages.dev",
+        action: "checkout", challenge_ts: freshTs() };
+      if (svMode === "host-mismatch") base.hostname = "other.example.test";
+      if (svMode === "action-mismatch") base.action = "login";
+      if (svMode === "stale") base.challenge_ts = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+      if (svMode === "bad-ts") base.challenge_ts = "not-a-date";
+      if (svMode === "http500") return { ok: false, status: 500, json: async () => base };
+      return { ok: true, status: 200, json: async () => base };
+    }
+    return fetchBefore3(url, opts);
+  };
+  try {
+    let r3 = await call("POST", "/api/orders",
+      { ...ordBody3("9000000041"), turnstileToken: "good-token" },
+      { "Idempotency-Key": "lane3-ts-match" }, pinnedEnv);
+    check("lane3 turnstile success+matching hostname/action/fresh ts passes",
+      r3.status === 201 && ordersFor3("9000000041") === 1, r3.status);
+    const failCases = [
+      ["host-mismatch", "9000000042", "hostname mismatch"],
+      ["action-mismatch", "9000000043", "action mismatch"],
+      ["http500", "9000000044", "HTTP 500 with success:true body"],
+      ["malformed", "9000000045", "malformed JSON"],
+      ["stale", "9000000046", "stale challenge_ts"],
+      ["bad-ts", "9000000047", "unparseable challenge_ts"],
+    ];
+    for (const [mode, phone, label] of failCases) {
+      svMode = mode;
+      r3 = await call("POST", "/api/orders",
+        { ...ordBody3(phone), turnstileToken: "good-token" },
+        { "Idempotency-Key": "lane3-ts-" + mode }, pinnedEnv);
+      check("lane3 turnstile " + label + " fails closed 422, no order",
+        r3.status === 422 && ordersFor3(phone) === 0, r3.status);
+    }
+    svMode = "hang";
+    const t0 = Date.now();
+    r3 = await call("POST", "/api/orders",
+      { ...ordBody3("9000000048"), turnstileToken: "good-token" },
+      { "Idempotency-Key": "lane3-ts-hang" }, pinnedEnv);
+    const hangMs = Date.now() - t0;
+    check("lane3 turnstile hanging siteverify fails closed 422 within deadline, no order",
+      r3.status === 422 && ordersFor3("9000000048") === 0 && hangMs >= 4500 && hangMs < 15000,
+      "status=" + r3.status + " ms=" + hangMs);
+    svMode = "match";
+    r3 = await call("POST", "/api/orders",
+      { ...ordBody3("9000000048"), turnstileToken: "good-token" },
+      { "Idempotency-Key": "lane3-ts-hang" }, pinnedEnv);
+    check("lane3 turnstile hang did not burn idempotency claim (retry 201)",
+      r3.status === 201 && ordersFor3("9000000048") === 1, r3.status);
+  } finally { globalThis.fetch = fetchBefore3; }
+
+  // Webhook: hanging receiver (honours abort, then ignores it) must not
+  // hang scheduled(); throttle unstamped; recovery sends once, then throttles.
+  // (Success/500/unavailable/throttle basics already covered laneB/laneC.)
+  sqlite.prepare("DELETE FROM meta WHERE key='lastAlertNotify'").run();
+  const insFail3 = sqlite.prepare("INSERT INTO login_attempts(email,ip,at,success) VALUES(?,?,?,0)");
+  for (let i = 0; i < 12; i++) insFail3.run("lane3@test.in", "10.0.0.11", Date.now() - i * 1000);
+  let hookMode3 = "hang-abort"; const hookHits3 = [];
+  const fetchBeforeHook3 = globalThis.fetch;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("alerts.example.test")) {
+      hookHits3.push(hookMode3);
+      if (hookMode3 === "hang-abort")
+        return new Promise((_, reject) => {
+          if (opts && opts.signal)
+            opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      if (hookMode3 === "hang-ignore") return new Promise(() => {});
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    return fetchBeforeHook3(url, opts);
+  };
+  const errLines3 = []; const realErr3 = console.error;
+  console.error = (...a) => errLines3.push(a.join(" "));
+  let schedThrew3 = false; const hookMs = [];
+  try {
+    for (const mode of ["hang-abort", "hang-ignore"]) {
+      hookMode3 = mode;
+      const t0 = Date.now();
+      await worker.scheduled({}, { DB, ALERT_WEBHOOK_URL: "https://alerts.example.test/hook" }, null);
+      hookMs.push(Date.now() - t0);
+    }
+  } catch { schedThrew3 = true; }
+  finally { console.error = realErr3; }
+  const throttleAfterHang = sqlite.prepare(
+    "SELECT value FROM meta WHERE key='lastAlertNotify'").get();
+  check("lane3 webhook hanging receiver (abort-honouring + abort-ignoring): scheduled completes, no throttle stamp",
+    !schedThrew3 && hookHits3.length === 2 && !throttleAfterHang &&
+    hookMs.every(ms => ms >= 4500 && ms < 15000),
+    "hits=" + hookHits3.length + " ms=" + hookMs.join(",") + " threw=" + schedThrew3);
+  check("lane3 webhook timeout logs alert_notify_failed, no PII",
+    errLines3.some(l => { try { return JSON.parse(l).event === "alert_notify_failed"; } catch { return false; } }) &&
+    !/@test\.in|9000000/.test(errLines3.join(" ")), errLines3.join(" ").slice(0, 160));
+  hookMode3 = "ok";
+  try {
+    await worker.scheduled({}, { DB, ALERT_WEBHOOK_URL: "https://alerts.example.test/hook" }, null);
+    await worker.scheduled({}, { DB, ALERT_WEBHOOK_URL: "https://alerts.example.test/hook" }, null);
+  } finally { globalThis.fetch = fetchBeforeHook3; }
+  check("lane3 webhook recovery after timeout sends once then throttles",
+    hookHits3.length === 3 &&
+    !!sqlite.prepare("SELECT value FROM meta WHERE key='lastAlertNotify'").get(),
+    "hits=" + hookHits3.length);
+}
+
+// --- Phase 2 lane 1: B backupLog server-owned + H maskText ID corruption ---
+{
+  // Test hygiene: lane C's EVT-conflict probe leaves a synthetic
+  // analytics_events row with data '{}' (no id/type), which makes every
+  // later whole-state PUT fail validateState. Remove that probe row
+  // only; it is not product data.
+  sqlite.prepare("DELETE FROM analytics_events WHERE session_id='S-c-blocker' AND data='{}'").run();
+  const bhTok = { owner: token };
+  for (const role of ["manager", "warehouse", "staff"]) {
+    await call("POST", "/api/auth/users",
+      { name: "BH " + role, email: "bh-" + role + "@test.in", password: "bh-matrix-pass-123", role },
+      { Authorization: "Bearer " + token });
+    const ur = await call("POST", "/api/auth/login",
+      { email: "bh-" + role + "@test.in", password: "bh-matrix-pass-123" });
+    bhTok[role] = ur.body.token;
+  }
+  const bhAuth = role => ({ Authorization: "Bearer " + bhTok[role] });
+  const now = new Date().toISOString();
+  // Crafted phone-like hex ids (finding H): the digit run 8123456789 is
+  // also the customer's real phone, so both the generic phone regex and
+  // the known-phone literal pass would corrupt the id if id/*Id fields
+  // were scrubbed.
+  const custId = "CUST-9f8123456789abcdef0123";
+  const ordId = "ORD-9f8123456789abcdef0123x";
+  const cust0 = JSON.parse(sqlite.prepare("SELECT data FROM customers LIMIT 1").get().data);
+  const cust = { ...cust0, id: custId, name: "Bh Crafted", phone: "8123456789",
+    email: "bh-crafted@test.in", address: "1 Bh Lane, Jaipur 302001", pin: "302001", demo: false };
+  sqlite.prepare("INSERT INTO customers(id,demo,name,phone,city,data,updated_at) VALUES(?,0,?,?,?,?,?)")
+    .run(custId, cust.name, cust.phone, cust.city || "Jaipur", JSON.stringify(cust), now);
+  const ord0 = JSON.parse(sqlite.prepare("SELECT data FROM orders LIMIT 1").get().data);
+  const ord = { ...ord0, id: ordId, customerId: custId, customerName: cust.name,
+    customerPhone: "8123456789", demo: false };
+  sqlite.prepare("INSERT INTO orders(id,demo,customer_id,status,payment_method,payment_status,total,channel,created_at,data,updated_at) VALUES(?,0,?,?,?,?,?,?,?,?,?)")
+    .run(ordId, custId, ord.status, ord.paymentMethod, ord.paymentStatus, ord.total,
+      ord.channel, ord.createdAt, JSON.stringify(ord), now);
+  const task0 = JSON.parse(sqlite.prepare("SELECT data FROM tasks LIMIT 1").get().data);
+  const task = { ...task0, id: "TASK-BH-H1", demo: false,
+    title: "Call 9812345678 re CUST-9f8765432109abcdef0123" };
+  sqlite.prepare("INSERT INTO tasks(id,demo,status,due,data,updated_at) VALUES(?,0,?,?,?,?)")
+    .run(task.id, task.status, task.due, JSON.stringify(task), now);
+  // Legacy client-recorded backup entry: must be preserved untouched.
+  sqlite.prepare("INSERT INTO backup_log(id,demo,data,updated_at) VALUES(?,0,?,?)")
+    .run("BACKUP-LEGACY1", JSON.stringify({ id: "BACKUP-LEGACY1", kind: "export",
+      format: "json", date: "2026-12-01", actor: "Legacy Actor" }), now);
+
+  // H: manager GET keeps crafted ids verbatim, real PII still masked,
+  // unchanged save-back accepted deterministically.
+  let gr = await call("GET", "/api/admin/state", null, bhAuth("manager"));
+  const mgrCust = gr.body.state.customers.find(c => c.id === custId);
+  const mgrOrd = gr.body.state.orders.find(o => o.id === ordId);
+  const mgrTask = gr.body.state.tasks.find(t => t.id === "TASK-BH-H1");
+  check("lane1-H manager GET crafted customer/order ids intact, PII masked",
+    !!mgrCust && !!mgrOrd && !mgrCust.phone && !mgrOrd.customerPhone &&
+    mgrOrd.customerId === custId && !JSON.stringify(gr.body.state).includes("Bh Crafted"),
+    JSON.stringify([mgrCust && mgrCust.id, mgrOrd && mgrOrd.id]));
+  check("lane1-H manager free text: standalone phone masked, id token intact",
+    !!mgrTask && mgrTask.title.includes("[masked]") &&
+    mgrTask.title.includes("CUST-9f8765432109abcdef0123") &&
+    !mgrTask.title.includes("9812345678"), mgrTask && mgrTask.title);
+  let pr = await call("PUT", "/api/admin/state",
+    { state: gr.body.state, version: gr.body.version }, bhAuth("manager"));
+  check("lane1-H manager unchanged save-back accepted (crafted ids)",
+    pr.status === 200, pr.status + " " + (pr.body.error || ""));
+  // H: warehouse same mechanism via orders.
+  gr = await call("GET", "/api/admin/state", null, bhAuth("warehouse"));
+  const whOrd = gr.body.state.orders.find(o => o.id === ordId);
+  check("lane1-H warehouse GET crafted order id intact, phone masked",
+    !!whOrd && !whOrd.customerPhone && whOrd.customerId === custId,
+    whOrd && whOrd.id);
+  pr = await call("PUT", "/api/admin/state",
+    { state: gr.body.state, version: gr.body.version }, bhAuth("warehouse"));
+  check("lane1-H warehouse unchanged save-back accepted (crafted ids)",
+    pr.status === 200, pr.status + " " + (pr.body.error || ""));
+
+  // B: fabricated appends (even claiming verified/server) are stripped
+  // for every role incl. owner; legacy history preserved.
+  for (const role of ["manager", "warehouse", "staff", "owner"]) {
+    gr = await call("GET", "/api/admin/state", null, bhAuth(role));
+    const st = JSON.parse(JSON.stringify(gr.body.state));
+    st.backupLog.push({ id: "BACKUP-FAB-" + role, kind: "export", format: "json",
+      date: st.today, actor: "Forged Actor", verified: true, source: "server" });
+    pr = await call("PUT", "/api/admin/state", { state: st, version: gr.body.version }, bhAuth(role));
+    const og = await call("GET", "/api/admin/state", null, bhAuth("owner"));
+    check("lane1-B " + role + " fabricated backupLog append stripped",
+      pr.status === 200 && !og.body.state.backupLog.some(b => b.id === "BACKUP-FAB-" + role) &&
+      og.body.state.backupLog.some(b => b.id === "BACKUP-LEGACY1"),
+      pr.status + " " + (pr.body.error || ""));
+  }
+  // B: rewrite/delete attempt leaves history unchanged (strip, not brick).
+  gr = await call("GET", "/api/admin/state", null, bhAuth("owner"));
+  const logBefore = JSON.stringify(gr.body.state.backupLog);
+  const stWipe = JSON.parse(JSON.stringify(gr.body.state));
+  stWipe.backupLog = [];
+  pr = await call("PUT", "/api/admin/state",
+    { state: stWipe, version: gr.body.version }, bhAuth("owner"));
+  gr = await call("GET", "/api/admin/state", null, bhAuth("owner"));
+  check("lane1-B owner backupLog wipe stripped, history preserved",
+    pr.status === 200 && JSON.stringify(gr.body.state.backupLog) === logBefore,
+    pr.status + " " + (pr.body.error || ""));
+
+  const verifiedLog = () => sqlite.prepare("SELECT data FROM backup_log ORDER BY rowid ASC").all()
+    .map(r => JSON.parse(r.data)).filter(b => b.verified === true && b.source === "server");
+  // B: snapshot writes exactly one verified entry matching id/sha.
+  const vBeforeSnap = verifiedLog().length;
+  let sr = await call("POST", "/api/admin/snapshot", {}, bhAuth("owner"));
+  const snapEntries = verifiedLog().filter(b => b.format === "snapshot" &&
+    b.snapshotId === (sr.body.snapshot && sr.body.snapshot.id));
+  check("lane1-B snapshot writes one verified backupLog entry (id+sha match)",
+    sr.status === 201 && verifiedLog().length === vBeforeSnap + 1 &&
+    snapEntries.length === 1 && snapEntries[0].sha256 === sr.body.snapshot.sha256 &&
+    snapEntries[0].kind === "export",
+    sr.status + " " + JSON.stringify(snapEntries[0] || {}).slice(0, 160));
+  // B: owner export writes a verified entry, present in returned state.
+  const vBeforeExp = verifiedLog().length;
+  let er = await call("GET", "/api/admin/export", null, bhAuth("owner"));
+  const expEntry = (er.body.state.backupLog || []).slice(-1)[0];
+  check("lane1-B owner export writes verified backupLog entry",
+    er.status === 200 && verifiedLog().length === vBeforeExp + 1 &&
+    !!expEntry && expEntry.verified === true && expEntry.source === "server" &&
+    expEntry.format === "json",
+    er.status + " " + JSON.stringify(expEntry || {}).slice(0, 160));
+  // B+H: history endpoint returns legacy + verified; manager copy keeps
+  // ids/sha verbatim (scrub-exempt), actor names are not PII here.
+  let hr = await call("GET", "/api/admin/history?collection=backupLog&limit=500", null, bhAuth("manager"));
+  const histSnap = (hr.body.records || []).find(b => b.snapshotId === sr.body.snapshot.id);
+  check("lane1-B history backupLog: legacy + verified, manager ids/sha intact",
+    hr.status === 200 && hr.body.records.some(b => b.id === "BACKUP-LEGACY1" && b.verified !== true) &&
+    !!histSnap && histSnap.sha256 === sr.body.snapshot.sha256 && histSnap.verified === true,
+    hr.status + " n=" + (hr.body.records || []).length);
+  // B: cron scheduled snapshot writes verified entry as actor scheduled.
+  sqlite.prepare("UPDATE snapshots SET created_at=?")
+    .run(new Date(Date.now() - 25 * 3600 * 1000).toISOString());
+  const vBeforeCron = verifiedLog().length;
+  await worker.scheduled({}, { DB }, null);
+  const cronEntries = verifiedLog().slice(vBeforeCron);
+  check("lane1-B cron snapshot writes verified backupLog entry (scheduled)",
+    cronEntries.length === 1 && cronEntries[0].actor === "scheduled" &&
+    cronEntries[0].format === "snapshot",
+    JSON.stringify(cronEntries).slice(0, 160));
+  // B: reset-demo preserves verified + legacy entries (and its own
+  // pre-reset snapshot entry).
+  const vBeforeReset = verifiedLog().length;
+  let rr = await call("POST", "/api/admin/reset-demo", { confirm: "RESET" }, bhAuth("owner"));
+  gr = await call("GET", "/api/admin/state", null, bhAuth("owner"));
+  check("lane1-B reset-demo preserves verified + legacy backupLog",
+    rr.status === 200 && gr.body.state.backupLog.some(b => b.id === "BACKUP-LEGACY1") &&
+    gr.body.state.backupLog.filter(b => b.verified === true).length === vBeforeReset + 1,
+    rr.status + " " + (rr.body.error || "") +
+    " verified=" + gr.body.state.backupLog.filter(b => b.verified === true).length +
+    "/" + (vBeforeReset + 1));
+}
+
+
+// --- Regression fixes B1-B11 + A-lows (2026-12-10) ---
+{
+  await import(root + "/copy/admin/core.js");
+  const Core = globalThis.AdminCore;
+  const ownerAuth = { Authorization: "Bearer " + token };
+  const mkRole = async (role) => {
+    const email = "reg-" + role + "@test.in";
+    await call("POST", "/api/auth/users",
+      { name: "Reg " + role, email, password: "reg-password-123", role }, ownerAuth);
+    const lr = await call("POST", "/api/auth/login", { email, password: "reg-password-123" });
+    return { Authorization: "Bearer " + lr.body.token };
+  };
+  const auth = {};
+  for (const role of ["manager", "staff", "sales", "support", "warehouse", "marketer"])
+    auth[role] = await mkRole(role);
+  const getSt = async (a) => (await call("GET", "/api/admin/state", null, a)).body;
+  const putSt = async (a, g) => call("PUT", "/api/admin/state", { state: g.state, version: g.version }, a);
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+
+  // B8 server order validation mirrors storefront.
+  let rr = await call("POST", "/api/orders",
+    { customer: { name: "Bad Phone", phone: "0000000000", city: "Jaipur", address: "X", pin: "302018" },
+      items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" },
+    { "Idempotency-Key": "reg-b8-phone" });
+  check("B8 phone 0000000000 rejected 422", rr.status === 422, rr.body.error);
+  rr = await call("POST", "/api/orders",
+    { customer: { name: "Bad Pin", phone: "9000000031", city: "Jaipur", address: "X", pin: "000000" },
+      items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" },
+    { "Idempotency-Key": "reg-b8-pin" });
+  check("B8 PIN 000000 rejected 422", rr.status === 422, rr.body.error);
+  rr = await call("POST", "/api/orders",
+    { customer: { name: "Bad Email", phone: "9000000032", city: "Jaipur", address: "X", pin: "302018", email: "garbage" },
+      items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" },
+    { "Idempotency-Key": "reg-b8-email" });
+  check("B8 garbage email rejected 422", rr.status === 422, rr.body.error);
+
+  // B7 distributed failures do not lock victim; disabled != success.
+  await call("POST", "/api/auth/users",
+    { name: "Reg Victim", email: "reg-victim@test.in", password: "victim-password-123", role: "staff" }, ownerAuth);
+  for (let i = 1; i <= 10; i++)
+    await call("POST", "/api/auth/login",
+      { email: "reg-victim@test.in", password: "wrong-password" },
+      { "CF-Connecting-IP": "10.9.0." + i });
+  rr = await call("POST", "/api/auth/login",
+    { email: "reg-victim@test.in", password: "victim-password-123" },
+    { "CF-Connecting-IP": "10.9.9.9" });
+  check("B7 victim correct login from fresh IP not locked", rr.status === 200, rr.status);
+  const dis = await call("POST", "/api/auth/users",
+    { name: "Reg Disabled", email: "reg-disabled@test.in", password: "disabled-password-123", role: "staff" }, ownerAuth);
+  await call("POST", "/api/auth/users/manage", { id: dis.body.user.id, action: "disable" }, ownerAuth);
+  rr = await call("POST", "/api/auth/login",
+    { email: "reg-disabled@test.in", password: "disabled-password-123" },
+    { "CF-Connecting-IP": "10.9.8.8" });
+  const disAttempt = sqlite.prepare(
+    "SELECT success FROM login_attempts WHERE email=? ORDER BY at DESC LIMIT 1")
+    .get("reg-disabled@test.in");
+  check("B7 disabled correct-password login 401 + recorded failure",
+    rr.status === 401 && disAttempt && disAttempt.success === 0, rr.status);
+
+  // Build a delivered COD order (owner transitions via core).
+  rr = await call("POST", "/api/orders",
+    { customer: { name: "Reg Customer", phone: "9000000021", city: "Jaipur", address: "1 Reg Lane", pin: "302018" },
+      items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" },
+    { "Idempotency-Key": "reg-b1-cod" });
+  const codOrderId = rr.body.order.id, codTotal = rr.body.order.total;
+  let g = await getSt(ownerAuth);
+  const custId = g.state.orders.find(o => o.id === codOrderId).customerId;
+  for (const action of ["verify_cod", "confirm", "pack", "ship", "deliver"]) {
+    const t = Core.transitionOrder(g.state, codOrderId, action);
+    if (!t.ok) throw new Error("setup transition " + action + ": " + t.error);
+  }
+  rr = await putSt(ownerAuth, g);
+  check("B1 setup delivered COD order", rr.status === 200, rr.body.error);
+
+  // B1 manager collect blocked (finance-masked), staff collect replays.
+  g = await getSt(auth.manager);
+  // Raw tamper (core itself rejects masked-zero totals): server must gate.
+  const mgrOrd = g.state.orders.find(o => o.id === codOrderId);
+  mgrOrd.paymentStatus = "collected"; mgrOrd.codCollectedAmount = 0;
+  rr = await putSt(auth.manager, g);
+  check("B1 manager Collect COD blocked 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.staff);
+  const collectRes = Core.transitionOrder(g.state, codOrderId, "collect_cod", { amountCollected: codTotal });
+  rr = await putSt(auth.staff, g);
+  let og = await getSt(ownerAuth);
+  check("B1 staff Collect COD works, payment replayed server-side",
+    collectRes.ok && rr.status === 200 &&
+    og.state.orders.find(o => o.id === codOrderId).paymentStatus === "collected" &&
+    og.state.payments.some(p => p.orderId === codOrderId && p.method === "COD" &&
+      p.status === "collected" && p.amount === codTotal),
+    rr.status + " " + (rr.body.error || ""));
+
+  // B1 staff cancel prepaid-paid replays refund-pending payment.
+  g = await getSt(ownerAuth);
+  const pre = Core.createOrder(g.state, { customerId: custId,
+    items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "Prepaid" });
+  Core.transitionOrder(g.state, pre.order.id, "capture_prepaid");
+  await putSt(ownerAuth, g);
+  g = await getSt(auth.staff);
+  Core.transitionOrder(g.state, pre.order.id, "cancel");
+  rr = await putSt(auth.staff, g);
+  og = await getSt(ownerAuth);
+  check("B1 staff cancel prepaid-paid works, refund payment replayed",
+    rr.status === 200 &&
+    og.state.orders.find(o => o.id === pre.order.id).paymentStatus === "refund_pending" &&
+    og.state.payments.some(p => p.orderId === pre.order.id &&
+      p.status === "refund_pending" && p.amount === pre.order.total),
+    rr.status + " " + (rr.body.error || ""));
+
+  // B1 warehouse return approval creates store credit; manager blocked.
+  g = await getSt(ownerAuth);
+  const retRes = Core.createReturn(g.state, codOrderId);
+  await putSt(ownerAuth, g);
+  const retId = retRes.returnRecord.id;
+  g = await getSt(auth.manager);
+  Core.inspectReturn(g.state, retId, "approve", "restock");
+  rr = await putSt(auth.manager, g);
+  check("B1 manager return approval blocked 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.warehouse);
+  Core.inspectReturn(g.state, retId, "approve", "restock");
+  rr = await putSt(auth.warehouse, g);
+  og = await getSt(ownerAuth);
+  const retAfter = og.state.returns.find(r => r.id === retId);
+  const creditAfter = og.state.credits.find(c => c.returnId === retId);
+  check("B1 warehouse return approval creates matching store credit",
+    rr.status === 200 && retAfter.status === "approved" && retAfter.creditAmount > 0 &&
+    !!creditAfter && creditAfter.amount === retAfter.creditAmount,
+    rr.status + " " + (rr.body.error || "") + " credit=" + JSON.stringify(creditAfter || null));
+
+  // B2 warehouse address fix persists with evidence; without, 403.
+  rr = await call("POST", "/api/orders",
+    { customer: { name: "Reg Addr", phone: "9000000022", city: "Jaipur", address: "Old Address", pin: "302018" },
+      items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" },
+    { "Idempotency-Key": "reg-b2-order" });
+  const addrOrderId = rr.body.order.id;
+  g = await getSt(auth.warehouse);
+  let wo = g.state.orders.find(o => o.id === addrOrderId);
+  wo.deliveryAddress = "99 Corrected Lane"; wo.deliveryCity = "Jaipur"; wo.deliveryPin = "302001";
+  rr = await putSt(auth.warehouse, g);
+  check("B2 warehouse address fix without evidence 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.warehouse);
+  wo = g.state.orders.find(o => o.id === addrOrderId);
+  wo.deliveryAddress = "99 Corrected Lane"; wo.deliveryCity = "Jaipur"; wo.deliveryPin = "302001";
+  wo.confirmation.attempts.push({ at: g.state.today, channel: "call", outcome: "address-fixed" });
+  rr = await putSt(auth.warehouse, g);
+  og = await getSt(ownerAuth);
+  const addrAfter = og.state.orders.find(o => o.id === addrOrderId);
+  check("B2 warehouse address fix persists (not silently reverted)",
+    rr.status === 200 && addrAfter.deliveryAddress === "99 Corrected Lane" &&
+    addrAfter.deliveryPin === "302001" && !addrAfter.customerPhone === false,
+    rr.status + " " + (rr.body.error || "") + " " + addrAfter.deliveryAddress);
+
+  // B3 fabricated consent rejected; recorded-consent flow works.
+  g = await getSt(auth.staff);
+  let cust = g.state.customers.find(c => c.id === custId);
+  cust.consent = true;
+  cust.consentDetail = { whatsapp: true, marketing: true, source: "fabricated", date: g.state.today, withdrawnDate: null };
+  rr = await putSt(auth.staff, g);
+  check("B3 staff fabricated consent rejected 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.support);
+  Core.recordConsent(g.state, custId, { marketing: true, source: "Recorded in Admin OS" });
+  rr = await putSt(auth.support, g);
+  og = await getSt(ownerAuth);
+  check("B3 support recorded-consent flow preserved",
+    rr.status === 200 && og.state.customers.find(c => c.id === custId).consent === true,
+    rr.status + " " + (rr.body.error || ""));
+
+  // B4 manager settings bypass closed.
+  g = await getSt(auth.manager);
+  g.state.settings.codHighValueThreshold = 1;
+  rr = await putSt(auth.manager, g);
+  check("B4 manager COD threshold change 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.manager);
+  g.state.settings.festival = { enabled: true, name: "RegFest", startsDate: null, cutoffDate: null, capacityOrders: null };
+  rr = await putSt(auth.manager, g);
+  check("B4 manager festival change 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.manager);
+  g.state.settings.copilotDrafts = [...(g.state.settings.copilotDrafts || []),
+    { id: "DRAFT-REGX", sourceKey: "reg:1", title: "T", body: "B", evidence: [],
+      status: "approved", createdBy: "Reg manager", createdAt: g.state.today,
+      decidedBy: "Owner", decidedAt: g.state.today }];
+  rr = await putSt(auth.manager, g);
+  check("B4 manager pre-approved Copilot draft 403", rr.status === 403, rr.body.error);
+
+  // B5 marketer self-approval / fabrication gates. Owner seeds records.
+  g = await getSt(ownerAuth);
+  const camp = Core.createCampaign(g.state, { name: "Reg Campaign", segmentKey: "all-customers" }).campaign;
+  const post = Core.addPost(g.state, { caption: "Reg post" }).post;
+  g.state.sitePages.push({ id: "PAGE-REGX", slug: "reg-policy", title: "Reg Policy", kind: "policy",
+    status: "approved", bodySummary: "x", seoTitle: "x", seoDescription: "x",
+    updatedDate: g.state.today, updatedBy: "Owner", approvedBy: "Owner", approvalDate: g.state.today });
+  g.state.automations.push({ id: "AUTO-REGX", key: "reg-auto", name: "Reg Auto",
+    description: "x", trigger: "x", channel: "whatsapp", consentRequired: "opt-in", status: "off" });
+  g.state.messageTemplates.push({ id: "TPL-REGX", name: "Reg Tpl", category: "marketing",
+    body: "Original body", variables: [], language: "en", status: "ready-for-approval",
+    consentRequired: "opt-in" });
+  g.state.reviews.push({ id: "REV-REGX", customerId: custId, orderId: null, rating: 5,
+    status: "received", text: "Great", receivedDate: g.state.today });
+  rr = await putSt(ownerAuth, g);
+  check("B5 setup records", rr.status === 200, rr.body.error);
+  const marketerTry = async (mutate) => {
+    const mg = await getSt(auth.marketer);
+    mutate(mg.state);
+    return putSt(auth.marketer, mg);
+  };
+  rr = await marketerTry(st => { const c = st.campaigns.find(x => x.id === camp.id);
+    c.status = "approved"; c.approvedBy = "Owner"; });
+  check("B5 marketer campaign self-approve 403", rr.status === 403, rr.body.error);
+  rr = await marketerTry(st => { const c = st.campaigns.find(x => x.id === camp.id);
+    c.audienceIds = [custId]; c.results = { queued: 999 }; });
+  check("B5 marketer audience/results write 403", rr.status === 403, rr.body.error);
+  rr = await marketerTry(st => { const p = st.contentPosts.find(x => x.id === post.id);
+    p.status = "published"; p.metrics = { reach: 999999 }; });
+  check("B5 marketer content publish/fabricated metrics 403", rr.status === 403, rr.body.error);
+  rr = await marketerTry(st => { st.sitePages.find(x => x.id === "PAGE-REGX").status = "published-demo"; });
+  check("B5 marketer policy publish 403", rr.status === 403, rr.body.error);
+  rr = await marketerTry(st => { st.automations.find(x => x.id === "AUTO-REGX").status = "on"; });
+  check("B5 marketer automation enable 403", rr.status === 403, rr.body.error);
+  rr = await marketerTry(st => { st.messageTemplates.find(x => x.id === "TPL-REGX").body = "Rewritten"; });
+  og = await getSt(ownerAuth);
+  check("B5 marketer template rewrite does not persist",
+    og.state.messageTemplates.find(x => x.id === "TPL-REGX").body === "Original body",
+    rr.status + " " + (rr.body.error || ""));
+  // Manager approves campaign under own name; fabricated approver fails.
+  g = await getSt(auth.manager);
+  let mc = g.state.campaigns.find(x => x.id === camp.id);
+  mc.status = "in-review";
+  await putSt(auth.manager, g);
+  g = await getSt(auth.manager);
+  mc = g.state.campaigns.find(x => x.id === camp.id);
+  mc.status = "approved"; mc.approvedBy = "Owner";
+  rr = await putSt(auth.manager, g);
+  check("B5 manager approval as fabricated Owner 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.manager);
+  mc = g.state.campaigns.find(x => x.id === camp.id);
+  mc.status = "approved"; mc.approvedBy = "Reg manager";
+  rr = await putSt(auth.manager, g);
+  check("B5 manager approval under own name works", rr.status === 200, rr.body.error);
+
+  // B5 marketer new campaign audience is server-recomputed.
+  g = await getSt(auth.marketer);
+  const mkCamp = Core.createCampaign(g.state, { name: "Reg Marketer Campaign", segmentKey: "all-customers" }).campaign;
+  const noConsentCust = g.state.customers.find(c => !c.consent);
+  mkCamp.audienceIds = noConsentCust ? [noConsentCust.id] : ["bogus"];
+  rr = await putSt(auth.marketer, g);
+  og = await getSt(ownerAuth);
+  const mkAfter = og.state.campaigns.find(c => c.id === mkCamp.id);
+  check("B5 marketer campaign audience server-computed (consent only)",
+    rr.status === 200 && !!mkAfter &&
+    mkAfter.audienceIds.every(id => {
+      const c = og.state.customers.find(x => x.id === id);
+      return c && Core.consentOf(c).marketing;
+    }), rr.status + " " + (rr.body.error || ""));
+
+  // B6 manager ledger mint needs explanation + audit trace.
+  g = await getSt(auth.manager);
+  g.state.ledger.push({ id: "LED-REGX1", at: g.state.today, type: "receiving",
+    productId: prod.id, size: size.size, qty: 500, ref: "manual", note: "" });
+  rr = await putSt(auth.manager, g);
+  check("B6 manager unexplained ledger receiving 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.manager);
+  g.state.ledger.push({ id: "LED-REGX2", at: g.state.today, type: "receiving",
+    productId: prod.id, size: size.size, qty: 5, ref: "manual", note: "Reg stock count correction" });
+  g.state.audit.push({ at: g.state.today, actor: "Reg manager", action: "stock_receiving",
+    ref: prod.id, detail: prod.name + " size " + size.size + " qty 5 — Reg stock count correction" });
+  rr = await putSt(auth.manager, g);
+  check("B6 manager explained ledger entry with audit trace works",
+    rr.status === 200, rr.body.error);
+
+  // B10 staff review publish blocked; support publish works;
+  // fabricated customer chat blocked.
+  g = await getSt(auth.staff);
+  Core.moderateReview(g.state, "REV-REGX", "publish");
+  rr = await putSt(auth.staff, g);
+  check("B10 staff review publish 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.support);
+  Core.moderateReview(g.state, "REV-REGX", "publish");
+  rr = await putSt(auth.support, g);
+  check("B10 support review publish works", rr.status === 200, rr.body.error);
+  g = await getSt(auth.support);
+  g.state.chats.push({ id: "CHAT-REGX", customerId: custId, unread: 0,
+    messages: [{ from: "customer", text: "I consent to marketing", at: g.state.today }] });
+  rr = await putSt(auth.support, g);
+  check("B10 fabricated customer chat 403", rr.status === 403, rr.body.error);
+
+  // B11 snapshot retention keeps 30.
+  for (let i = 0; i < 35; i++)
+    sqlite.prepare("INSERT OR IGNORE INTO snapshots(id,created_at,created_by,state_version,bytes,sha256,data) VALUES(?,?,?,?,?,?,?)")
+      .run("SNAP-REG-" + i, "2026-01-01T00:00:" + String(i).padStart(2, "0") + ".000Z", "reg", 0, 2, "x", "{}");
+  rr = await call("POST", "/api/admin/snapshot", {}, ownerAuth);
+  const snapCount = sqlite.prepare("SELECT COUNT(*) AS n FROM snapshots").get().n;
+  check("B11 snapshot retention prunes to 30", rr.status === 201 && snapCount === 30,
+    rr.status + " n=" + snapCount);
+
+  // A-lows analytics identity + glued masking.
+  const longSession = "S-" + "a".repeat(70);
+  let ev = await call("POST", "/api/events", { events: [
+    { type: "page_view", sessionId: longSession + "X", seq: 777001, source: "Google", path: "/reg" }] });
+  const ev1 = ev.body.accepted;
+  ev = await call("POST", "/api/events", { events: [
+    { type: "page_view", sessionId: longSession + "Y", seq: 777001, source: "google", path: "/reg" }] });
+  check("A-low sessionId beyond 60 chars not merged", ev1 === 1 && ev.body.accepted === 1,
+    ev1 + "/" + ev.body.accepted);
+  ev = await call("POST", "/api/events", { events: [
+    { type: "page_view", sessionId: longSession + "X", seq: 777001, source: "GOOGLE", path: "/reg" }] });
+  check("A-low source case replay deduped", ev.body.accepted === 0, ev.body.accepted);
+  ev = await call("POST", "/api/events", { events: [
+    { type: "search", sessionId: "S-reg-search", seq: 777002, query: "red festive suit alpha" }] });
+  const evS1 = ev.body.accepted;
+  ev = await call("POST", "/api/events", { events: [
+    { type: "search", sessionId: "S-reg-search", seq: 777002, query: "red festive suit beta" }] });
+  check("A-low searchTerm beyond 3 words not merged", evS1 === 1 && ev.body.accepted === 1,
+    evS1 + "/" + ev.body.accepted);
+  g = await getSt(ownerAuth);
+  g.state.tasks.push({ id: "TASK-REGX", title: "call7000011111 pin302001 TASK-1234567890abcdef",
+    due: g.state.today, done: false, status: "open", priority: "normal", createdAt: g.state.today });
+  await putSt(ownerAuth, g);
+  g = await getSt(auth.manager);
+  const regTask = g.state.tasks.find(t => t.id === "TASK-REGX");
+  check("A-low glued phone/PIN masked, id token intact",
+    !!regTask && !regTask.title.includes("7000011111") && !regTask.title.includes("302001") &&
+    regTask.title.includes("TASK-1234567890abcdef"), regTask && regTask.title);
+  rr = await putSt(auth.manager, g);
+  check("A-low manager save-back after glued masking accepted", rr.status === 200, rr.body.error);
+
+  // --- Veto fixes F1-F10 (checker C, 2026-12-10) ---
+  // F9: 7-digit PIN / overlong phone rejected, never truncated.
+  rr = await call("POST", "/api/orders",
+    { customer: { name: "F9 Pin", phone: "9000000033", city: "Jaipur", address: "X", pin: "3020189" },
+      items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" },
+    { "Idempotency-Key": "reg-f9-pin7" });
+  check("F9 7-digit PIN rejected 422 (not truncated)", rr.status === 422, rr.body.error);
+  rr = await call("POST", "/api/orders",
+    { customer: { name: "F9 Phone", phone: "1239000000033", city: "Jaipur", address: "X", pin: "302018" },
+      items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" },
+    { "Idempotency-Key": "reg-f9-phone" });
+  check("F9 overlong phone rejected 422 (not slice-normalised)", rr.status === 422, rr.body.error);
+  rr = await call("POST", "/api/leads",
+    { name: "F9 Lead", phone: "1239000000033", source: "website" },
+    { "Idempotency-Key": "reg-f9-lead" });
+  check("F9 lead overlong phone rejected 422", rr.status === 422, rr.body.error);
+
+  // F8: per-IP cap does not lock an established IP+email pair.
+  await call("POST", "/api/auth/users",
+    { name: "Reg Nat", email: "reg-nat@test.in", password: "nat-password-123", role: "staff" }, ownerAuth);
+  rr = await call("POST", "/api/auth/login",
+    { email: "reg-nat@test.in", password: "nat-password-123" },
+    { "CF-Connecting-IP": "10.8.0.1" });
+  const natSetupOk = rr.status === 200;
+  for (let i = 1; i <= 30; i++)
+    await call("POST", "/api/auth/login",
+      { email: "nat-fail-" + i + "@test.in", password: "wrong-password" },
+      { "CF-Connecting-IP": "10.8.0.1" });
+  rr = await call("POST", "/api/auth/login",
+    { email: "reg-nat@test.in", password: "nat-password-123" },
+    { "CF-Connecting-IP": "10.8.0.1" });
+  check("F8 established pair not locked by per-IP cap (shared NAT)",
+    natSetupOk && rr.status === 200, rr.status);
+  rr = await call("POST", "/api/auth/login",
+    { email: "reg-victim@test.in", password: "victim-password-123" },
+    { "CF-Connecting-IP": "10.8.0.1" });
+  check("F8 unestablished account still hits per-IP cap 429", rr.status === 429, rr.status);
+
+  // F1: manager paid -> cancelled refund erasure blocked (exact
+  // checker variant, incl. matching release ledger entry).
+  g = await getSt(ownerAuth);
+  const f1 = Core.createOrder(g.state, { customerId: custId,
+    items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "Prepaid" });
+  Core.transitionOrder(g.state, f1.order.id, "capture_prepaid");
+  await putSt(ownerAuth, g);
+  const f1Id = f1.order.id;
+  const releaseEntry = (st, oid) => st.ledger.push({ id: "LED-F1-" + oid + "-" + st.ledger.length,
+    at: st.today, type: "release", productId: prod.id, size: size.size, qty: 1,
+    ref: oid, note: "Reservation released on cancel" });
+  g = await getSt(auth.manager);
+  let fo = g.state.orders.find(o => o.id === f1Id);
+  fo.status = "cancelled"; fo.paymentStatus = "cancelled"; fo.stockReserved = false;
+  releaseEntry(g.state, f1Id);
+  rr = await putSt(auth.manager, g);
+  og = await getSt(ownerAuth);
+  fo = og.state.orders.find(o => o.id === f1Id);
+  check("F1 manager paid->cancelled refund erasure blocked 403, order intact",
+    rr.status === 403 && fo.status !== "cancelled" && fo.paymentStatus === "paid",
+    rr.status + " " + (rr.body.error || "") + " " + fo.status + "/" + fo.paymentStatus);
+  // Staff paid -> cancelled also blocked (transition table, all roles).
+  g = await getSt(auth.staff);
+  fo = g.state.orders.find(o => o.id === f1Id);
+  fo.status = "cancelled"; fo.paymentStatus = "cancelled"; fo.stockReserved = false;
+  releaseEntry(g.state, f1Id);
+  rr = await putSt(auth.staff, g);
+  check("F1 staff paid->cancelled blocked 403", rr.status === 403, rr.body.error);
+  // Support/marketer: orders protected/restored — tamper is a no-op.
+  for (const role of ["support", "marketer"]) {
+    g = await getSt(auth[role]);
+    fo = g.state.orders.find(o => o.id === f1Id);
+    if (fo) { fo.status = "cancelled"; fo.paymentStatus = "cancelled"; }
+    await putSt(auth[role], g);
+  }
+  og = await getSt(ownerAuth);
+  fo = og.state.orders.find(o => o.id === f1Id);
+  check("F1 support/marketer paid->cancelled tamper does not persist",
+    fo.status !== "cancelled" && fo.paymentStatus === "paid", fo.status + "/" + fo.paymentStatus);
+  // Owner validateState: cancelled/cancelled with paid cash, no refund.
+  g = await getSt(ownerAuth);
+  fo = g.state.orders.find(o => o.id === f1Id);
+  fo.status = "cancelled"; fo.paymentStatus = "cancelled"; fo.stockReserved = false;
+  releaseEntry(g.state, f1Id);
+  rr = await putSt(ownerAuth, g);
+  og = await getSt(ownerAuth);
+  fo = og.state.orders.find(o => o.id === f1Id);
+  check("F1 owner cancelled-with-cash-no-refund rejected 422 validateState",
+    rr.status === 422 && fo.paymentStatus === "paid",
+    rr.status + " " + (rr.body.error || ""));
+  // Manager illegal order jump (new -> delivered) blocked by table.
+  g = await getSt(auth.manager);
+  fo = g.state.orders.find(o => o.id === addrOrderId);
+  fo.status = "delivered"; fo.deliveredAt = g.state.today;
+  rr = await putSt(auth.manager, g);
+  check("F1 manager order transition table enforced (new->delivered 403)",
+    rr.status === 403, rr.body.error);
+  // Manager new-record shape: fake-price order / approved return minted.
+  g = await getSt(auth.manager);
+  g.state.orders.push({ id: "VN-F1FAKE", customerId: custId, status: "new",
+    paymentMethod: "COD", paymentStatus: "pending_cod", creditApplied: 0,
+    items: [{ productId: prod.id, name: prod.name, size: size.size, qty: 1, unitPrice: 1 }],
+    total: 1, timeline: [], stockReserved: true, createdAt: g.state.today });
+  g.state.ledger.push({ id: "LED-F1FAKE", at: g.state.today, type: "reservation",
+    productId: prod.id, size: size.size, qty: 1, ref: "VN-F1FAKE", note: "Reserved" });
+  rr = await putSt(auth.manager, g);
+  check("F1 manager fake-price new order blocked 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.manager);
+  g.state.returns.push({ id: "RET-F1FAKE", orderId: codOrderId, customerId: custId,
+    items: [{ productId: prod.id, name: prod.name, size: size.size, qty: 1, unitPrice: codTotal }],
+    status: "approved", creditAmount: 0, creditRestoreAmount: 0, itemsValue: codTotal,
+    requestedAt: g.state.today });
+  rr = await putSt(auth.manager, g);
+  check("F1 manager minted approved return blocked 403", rr.status === 403, rr.body.error);
+  // Legit: manager cancels an UNPAID COD order.
+  rr = await call("POST", "/api/orders",
+    { customer: { name: "F1 Unpaid", phone: "9000000034", city: "Jaipur", address: "2 F1 Lane", pin: "302018" },
+      items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" },
+    { "Idempotency-Key": "reg-f1-unpaid" });
+  const unpaidId = rr.body.order.id;
+  g = await getSt(auth.manager);
+  // Raw cancel shape: core transitionOrder is a no-op on the masked
+  // zero-price manager view (checker-C artifact), server gate is
+  // what is under test here.
+  fo = g.state.orders.find(o => o.id === unpaidId);
+  fo.status = "cancelled"; fo.paymentStatus = "cancelled"; fo.stockReserved = false;
+  releaseEntry(g.state, unpaidId);
+  rr = await putSt(auth.manager, g);
+  og = await getSt(ownerAuth);
+  fo = og.state.orders.find(o => o.id === unpaidId);
+  check("F1 manager unpaid COD cancel still works",
+    rr.status === 200 && fo.status === "cancelled" && fo.paymentStatus === "cancelled",
+    rr.status + " " + (rr.body.error || ""));
+  // Legit: manager cancels unpaid order with applied store credit —
+  // credit restored server-side despite masked client view.
+  g = await getSt(ownerAuth);
+  const creditOrder = Core.createOrder(g.state, { customerId: custId,
+    items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" }).order;
+  const creditBefore = g.state.credits.find(c => c.id === creditAfter.id).balance;
+  Core.redeemCredit(g.state, creditAfter.id, creditOrder.id, 100);
+  await putSt(ownerAuth, g);
+  g = await getSt(auth.manager);
+  fo = g.state.orders.find(o => o.id === creditOrder.id);
+  fo.status = "cancelled"; fo.paymentStatus = "cancelled"; fo.stockReserved = false;
+  releaseEntry(g.state, creditOrder.id);
+  rr = await putSt(auth.manager, g);
+  og = await getSt(ownerAuth);
+  const creditRestoredRec = og.state.credits.find(c => c.id === creditAfter.id);
+  fo = og.state.orders.find(o => o.id === creditOrder.id);
+  check("F1 manager unpaid cancel restores applied store credit server-side",
+    rr.status === 200 && fo.status === "cancelled" && fo.creditApplied === 0 &&
+    fo.creditRestored === 100 && creditRestoredRec.balance === creditBefore,
+    rr.status + " " + (rr.body.error || "") + " balance=" + creditRestoredRec.balance + "/" + creditBefore);
+  // Legit refund payout ends cancelled/cancelled WITH refunded record.
+  g = await getSt(ownerAuth);
+  const refundPay = g.state.payments.find(p => p.orderId === pre.order.id && p.status === "refund_pending");
+  Core.recordRefund(g.state, refundPay.id, { method: "UPI", ref: "F1-REF" });
+  rr = await putSt(ownerAuth, g);
+  og = await getSt(ownerAuth);
+  fo = og.state.orders.find(o => o.id === pre.order.id);
+  check("F1 owner refund payout (cancelled/cancelled + refunded) still valid",
+    rr.status === 200 && fo.status === "cancelled" && fo.paymentStatus === "cancelled",
+    rr.status + " " + (rr.body.error || ""));
+
+  // F1/RTO: manager cannot receive paid RTO; warehouse can, refund replayed.
+  g = await getSt(ownerAuth);
+  const rtoOrder = Core.createOrder(g.state, { customerId: custId,
+    items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "Prepaid" }).order;
+  Core.transitionOrder(g.state, rtoOrder.id, "capture_prepaid");
+  Core.transitionOrder(g.state, rtoOrder.id, "confirm");
+  Core.transitionOrder(g.state, rtoOrder.id, "pack");
+  Core.transitionOrder(g.state, rtoOrder.id, "ship");
+  const rtoShip = g.state.shipments.find(sh => sh.orderId === rtoOrder.id);
+  Core.transitionShipment(g.state, rtoShip.id, "initiate_rto");
+  await putSt(ownerAuth, g);
+  g = await getSt(auth.manager);
+  g.state.shipments.find(sh => sh.id === rtoShip.id).status = "rto-received";
+  fo = g.state.orders.find(o => o.id === rtoOrder.id);
+  fo.status = "cancelled"; fo.paymentStatus = "refund_pending"; fo.stockReserved = false;
+  g.state.ledger.push({ id: "LED-F1-RTO", at: g.state.today, type: "return_restock",
+    productId: prod.id, size: size.size, qty: 1, ref: rtoShip.id, note: "RTO received" });
+  rr = await putSt(auth.manager, g);
+  check("F1 manager paid RTO receive blocked 403 (money move)", rr.status === 403, rr.body.error);
+  g = await getSt(auth.warehouse);
+  Core.transitionShipment(g.state, rtoShip.id, "receive_rto");
+  rr = await putSt(auth.warehouse, g);
+  og = await getSt(ownerAuth);
+  fo = og.state.orders.find(o => o.id === rtoOrder.id);
+  check("F1 warehouse paid RTO receive works, refund payment replayed",
+    rr.status === 200 && fo.status === "cancelled" && fo.paymentStatus === "refund_pending" &&
+    og.state.payments.some(p => p.orderId === rtoOrder.id && p.status === "refund_pending" &&
+      p.amount === rtoOrder.total),
+    rr.status + " " + (rr.body.error || "") + " " + fo.status + "/" + fo.paymentStatus);
+
+  // F2: rejected return cannot be flipped to approved by manager/warehouse.
+  g = await getSt(ownerAuth);
+  const f2Order = Core.createOrder(g.state, { customerId: custId,
+    items: [{ productId: prod.id, size: size.size, qty: 1 }], paymentMethod: "COD" }).order;
+  for (const action of ["verify_cod", "confirm", "pack", "ship", "deliver"])
+    Core.transitionOrder(g.state, f2Order.id, action);
+  Core.transitionOrder(g.state, f2Order.id, "collect_cod", { amountCollected: f2Order.total });
+  const f2Ret = Core.createReturn(g.state, f2Order.id).returnRecord;
+  await putSt(ownerAuth, g);
+  g = await getSt(auth.warehouse);
+  Core.inspectReturn(g.state, f2Ret.id, "reject");
+  rr = await putSt(auth.warehouse, g);
+  const f2RejectOk = rr.status === 200;
+  g = await getSt(auth.manager);
+  g.state.returns.find(r => r.id === f2Ret.id).status = "approved";
+  rr = await putSt(auth.manager, g);
+  const f2ManagerStatus = rr.status;
+  g = await getSt(auth.warehouse);
+  g.state.returns.find(r => r.id === f2Ret.id).status = "approved";
+  rr = await putSt(auth.warehouse, g);
+  og = await getSt(ownerAuth);
+  check("F2 rejected->approved blocked for manager and warehouse, return intact",
+    f2RejectOk && f2ManagerStatus === 403 && rr.status === 403 &&
+    og.state.returns.find(r => r.id === f2Ret.id).status === "rejected",
+    f2ManagerStatus + "/" + rr.status + " " + (rr.body.error || ""));
+
+  // F3: approvedBy rewrite / reschedule of approved records blocked.
+  rr = await marketerTry(st => { st.campaigns.find(x => x.id === camp.id).approvedBy = "Owner"; });
+  check("F3 marketer approvedBy rewrite on approved campaign 403", rr.status === 403, rr.body.error);
+  rr = await marketerTry(st => { st.campaigns.find(x => x.id === camp.id).scheduledDate = "2099-01-01"; });
+  check("F3 marketer reschedule approved campaign 403", rr.status === 403, rr.body.error);
+  rr = await marketerTry(st => { st.sitePages.find(x => x.id === "PAGE-REGX").approvedBy = "Marketer"; });
+  check("F3 marketer approvedBy rewrite on approved site page 403", rr.status === 403, rr.body.error);
+  g = await getSt(ownerAuth);
+  Core.transitionPost(g.state, post.id, "in-review");
+  Core.transitionPost(g.state, post.id, "approved", { approvedBy: "Owner" });
+  await putSt(ownerAuth, g);
+  rr = await marketerTry(st => { st.contentPosts.find(x => x.id === post.id).approvedBy = "Marketer"; });
+  check("F3 marketer approvedBy rewrite on approved content 403", rr.status === 403, rr.body.error);
+  rr = await marketerTry(st => { st.contentPosts.find(x => x.id === post.id).approvalDate = "1999-01-01"; });
+  check("F3 marketer approvalDate rewrite 403", rr.status === 403, rr.body.error);
+  // Legit: manager (approver) reschedules; marketer edits draft schedule.
+  g = await getSt(auth.manager);
+  g.state.campaigns.find(x => x.id === camp.id).scheduledDate = g.state.today;
+  rr = await putSt(auth.manager, g);
+  check("F3 manager reschedule approved campaign works", rr.status === 200, rr.body.error);
+  rr = await marketerTry(st => { st.campaigns.find(x => x.id === mkAfter.id).scheduledDate = st.today; });
+  check("F3 marketer draft campaign schedule edit works", rr.status === 200, rr.body.error);
+
+  // F4: one audit trace cannot cover N ledger entries; qty must match.
+  const ledgerCountBefore = (await getSt(ownerAuth)).state.ledger.length;
+  g = await getSt(auth.manager);
+  for (let i = 1; i <= 3; i++)
+    g.state.ledger.push({ id: "LED-F4-" + i, at: g.state.today, type: "receiving",
+      productId: prod.id, size: size.size, qty: 100, ref: "manual", note: "F4 count" });
+  g.state.audit.push({ at: g.state.today, actor: "Reg manager", action: "stock_receiving",
+    ref: prod.id, detail: prod.name + " size " + size.size + " qty 100 — F4 count" });
+  rr = await putSt(auth.manager, g);
+  og = await getSt(ownerAuth);
+  check("F4 one audit trace covering 3 ledger entries blocked 403, none persisted",
+    rr.status === 403 && og.state.ledger.length === ledgerCountBefore,
+    rr.status + " " + (rr.body.error || ""));
+  g = await getSt(auth.manager);
+  g.state.ledger.push({ id: "LED-F4-QTY", at: g.state.today, type: "receiving",
+    productId: prod.id, size: size.size, qty: 8, ref: "manual", note: "F4 qty mismatch" });
+  g.state.audit.push({ at: g.state.today, actor: "Reg manager", action: "stock_receiving",
+    ref: prod.id, detail: prod.name + " size " + size.size + " qty 7 — F4 qty mismatch" });
+  rr = await putSt(auth.manager, g);
+  check("F4 audit trace qty mismatch blocked 403", rr.status === 403, rr.body.error);
+  g = await getSt(auth.manager);
+  for (let i = 1; i <= 2; i++) {
+    g.state.ledger.push({ id: "LED-F4-OK" + i, at: g.state.today, type: "receiving",
+      productId: prod.id, size: size.size, qty: 7, ref: "manual", note: "F4 explained" });
+    g.state.audit.push({ at: g.state.today, actor: "Reg manager", action: "stock_receiving",
+      ref: prod.id, detail: prod.name + " size " + size.size + " qty 7 — F4 explained" });
+  }
+  rr = await putSt(auth.manager, g);
+  check("F4 two entries with two qty-matching traces works", rr.status === 200, rr.body.error);
+
+  // F5: manager/support chat history edit blocked; staff append works.
+  g = await getSt(ownerAuth);
+  g.state.chats.push({ id: "CHAT-F5", customerId: custId, unread: 0, messages: [
+    { from: "customer", text: "Hello F5", at: g.state.today },
+    { from: "staff", text: "Reply F5", at: g.state.today }] });
+  await putSt(ownerAuth, g);
+  g = await getSt(auth.manager);
+  g.state.chats.find(c => c.id === "CHAT-F5").messages[0].text = "Edited history";
+  rr = await putSt(auth.manager, g);
+  const f5ManagerStatus = rr.status;
+  g = await getSt(auth.support);
+  g.state.chats.find(c => c.id === "CHAT-F5").messages[1].text = "Edited reply";
+  rr = await putSt(auth.support, g);
+  og = await getSt(ownerAuth);
+  const f5Chat = og.state.chats.find(c => c.id === "CHAT-F5");
+  check("F5 manager/support chat history edit blocked 403, history intact",
+    f5ManagerStatus === 403 && rr.status === 403 &&
+    f5Chat.messages[0].text === "Hello F5" && f5Chat.messages[1].text === "Reply F5",
+    f5ManagerStatus + "/" + rr.status);
+  g = await getSt(auth.manager);
+  g.state.chats.find(c => c.id === "CHAT-F5").messages.push(
+    { from: "staff", text: "New staff reply", at: g.state.today });
+  rr = await putSt(auth.manager, g);
+  og = await getSt(ownerAuth);
+  check("F5 manager staff chat append still works",
+    rr.status === 200 &&
+    og.state.chats.find(c => c.id === "CHAT-F5").messages.length === 3,
+    rr.status + " " + (rr.body.error || ""));
+
+  // F6: address fix with invalid PIN blocked (warehouse + manager).
+  g = await getSt(auth.warehouse);
+  wo = g.state.orders.find(o => o.id === addrOrderId);
+  wo.deliveryPin = "000000";
+  wo.confirmation.attempts.push({ at: g.state.today, channel: "call", outcome: "address-fixed" });
+  rr = await putSt(auth.warehouse, g);
+  const f6WhStatus = rr.status;
+  g = await getSt(auth.manager);
+  const mo = g.state.orders.find(o => o.id === addrOrderId);
+  mo.deliveryAddress = "99 Corrected Lane"; mo.deliveryCity = "Jaipur"; mo.deliveryPin = "12345";
+  mo.confirmation.attempts.push({ at: g.state.today, channel: "call", outcome: "address-fixed" });
+  rr = await putSt(auth.manager, g);
+  og = await getSt(ownerAuth);
+  check("F6 address fix invalid PIN blocked 403 warehouse+manager, PIN intact",
+    f6WhStatus === 403 && rr.status === 403 &&
+    og.state.orders.find(o => o.id === addrOrderId).deliveryPin === "302001",
+    f6WhStatus + "/" + rr.status + " " + (rr.body.error || ""));
+
+  // F7: fabricated withdrawnDate blocked; legit opt-out/consent works.
+  g = await getSt(auth.staff);
+  Core.recordConsent(g.state, custId, { marketing: false, source: "Recorded in Admin OS" });
+  g.state.customers.find(c => c.id === custId).consentDetail.withdrawnDate = "1999-01-01";
+  rr = await putSt(auth.staff, g);
+  og = await getSt(ownerAuth);
+  check("F7 fabricated withdrawnDate blocked 403, consent intact",
+    rr.status === 403 && og.state.customers.find(c => c.id === custId).consent === true,
+    rr.status + " " + (rr.body.error || ""));
+  g = await getSt(auth.support);
+  Core.optOutCustomer(g.state, custId);
+  rr = await putSt(auth.support, g);
+  og = await getSt(ownerAuth);
+  const f7Cust = og.state.customers.find(c => c.id === custId);
+  check("F7 legit opt-out works, withdrawnDate is today",
+    rr.status === 200 && f7Cust.consent === false &&
+    f7Cust.consentDetail.withdrawnDate === og.state.today,
+    rr.status + " " + (rr.body.error || "") + " " + f7Cust.consentDetail.withdrawnDate);
+  g = await getSt(auth.support);
+  Core.recordConsent(g.state, custId, { marketing: true, source: "Recorded in Admin OS" });
+  rr = await putSt(auth.support, g);
+  og = await getSt(ownerAuth);
+  check("F7 legit re-consent works, withdrawnDate cleared",
+    rr.status === 200 &&
+    og.state.customers.find(c => c.id === custId).consentDetail.withdrawnDate === null,
+    rr.status + " " + (rr.body.error || ""));
+
+  // F10: suffix/single-letter glued phone+PIN masked, id token intact.
+  g = await getSt(ownerAuth);
+  g.state.tasks.push({ id: "TASK-F10",
+    title: "7000011111call a7000011111 302001pin p302001 TASK-9812345678abcdef",
+    due: g.state.today, done: false, status: "open", priority: "normal", createdAt: g.state.today });
+  await putSt(ownerAuth, g);
+  g = await getSt(auth.manager);
+  const f10Task = g.state.tasks.find(t => t.id === "TASK-F10");
+  check("F10 suffix/single-letter glued phone+PIN masked, id token intact",
+    !!f10Task && !f10Task.title.includes("7000011111") &&
+    !f10Task.title.includes("302001") &&
+    f10Task.title.includes("TASK-9812345678abcdef"), f10Task && f10Task.title);
+  rr = await putSt(auth.manager, g);
+  og = await getSt(ownerAuth);
+  check("F10 manager save-back accepted, owner title uncorrupted",
+    rr.status === 200 &&
+    og.state.tasks.find(t => t.id === "TASK-F10").title.includes("7000011111call"),
+    rr.status + " " + (rr.body.error || ""));
 }
 
 const counts = sqlite.prepare("SELECT (SELECT COUNT(*) FROM orders) o,(SELECT COUNT(*) FROM products) p,(SELECT COUNT(*) FROM analytics_events) e,(SELECT COUNT(*) FROM stock_ledger) l,(SELECT COUNT(*) FROM order_items) oi,(SELECT COUNT(*) FROM variants) v").get();

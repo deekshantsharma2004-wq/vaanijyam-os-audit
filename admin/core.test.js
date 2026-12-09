@@ -900,6 +900,32 @@ function main() {
     assert.deepStrictEqual(Core.balances(st2, pick2.product.id, pick2.size), before);
   });
 
+  check('validateState F1: cancelled paid order needs matching refund record', () => {
+    const st = Core.seedState(products);
+    const pick = stockedSize(st, 3);
+    const created = Core.createOrder(st, { customerId: 'C1',
+      items: [{ productId: pick.product.id, size: pick.size, qty: 1 }], paymentMethod: 'Prepaid' });
+    assert.ok(created.ok, created.error);
+    assert.ok(Core.transitionOrder(st, created.order.id, 'capture_prepaid').ok);
+    assert.ok(Core.transitionOrder(st, created.order.id, 'cancel').ok);
+    eq(created.order.paymentStatus, 'refund_pending');
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+    // Erasure variant: cancelled/cancelled, paid cash, no refund record.
+    const v = JSON.parse(JSON.stringify(st));
+    const vo = v.orders.find(o => o.id === created.order.id);
+    vo.paymentStatus = 'cancelled';
+    v.payments = v.payments.filter(p => !(p.orderId === vo.id && p.status === 'refund_pending'));
+    eq(Core.validateState(v).ok, false);
+    assert.ok(Core.validateState(v).errors.some(e => /refund obligation missing/.test(e)),
+      Core.validateState(v).errors.join('; '));
+    // Legitimate payout: cancelled/cancelled WITH refunded record.
+    const refundPay = st.payments.find(p => p.orderId === created.order.id && p.status === 'refund_pending');
+    assert.ok(Core.recordRefund(st, refundPay.id, { method: 'UPI', ref: 'F1-TEST' }).ok);
+    eq(created.order.status, 'cancelled');
+    eq(created.order.paymentStatus, 'cancelled');
+    assert.ok(Core.validateState(st).ok, Core.validateState(st).errors.join('; '));
+  });
+
   check('settings/inbox/search/low-stock/collect guards (MED round)', () => {
     const st = Core.seedState(products);
     eq(Core.updateSettings(st, { exchangeDays: 0 }).ok, false);
@@ -1419,6 +1445,33 @@ function main() {
     eq(st.backupLog.length, before + 1);
     assert.ok(/no server backup was taken/i.test(st.audit[st.audit.length - 1].detail));
     eq(Core.backupSummary(st).exportOverdue, false);
+    // Client-recorded entries are explicitly unverified (lane B).
+    eq(st.backupLog[st.backupLog.length - 1].verified, false);
+    eq(st.backupLog[st.backupLog.length - 1].source, 'client');
+  });
+
+  check('backup: verified vs legacy unverified summary (lane B)', () => {
+    const st = Core.seedState(products);
+    st.today = '2026-12-10';
+    // Legacy-only recent export counts until first verified entry
+    // exists (no false day-one overdue alarm), labelled unverified.
+    st.backupLog = [{ id: 'BACKUP-1', kind: 'export', format: 'json',
+      date: '2026-12-09', actor: 'Legacy' }];
+    let s = Core.backupSummary(st);
+    eq(s.exportOverdue, false); eq(s.verifiedExports, 0);
+    eq(s.unverifiedEntries, 1); eq(s.lastExportVerified, false);
+    // Once a verified entry exists, a recent legacy entry no longer
+    // suppresses overdue when the last verified export is old.
+    st.backupLog.push({ id: 'BACKUP-SRV-ax', kind: 'export', format: 'snapshot',
+      date: '2026-10-01', actor: 'Owner', verified: true, source: 'server' });
+    s = Core.backupSummary(st);
+    eq(s.exportOverdue, true); eq(s.verifiedExports, 1);
+    eq(s.lastExportVerified, true); eq(s.lastExport.date, '2026-10-01');
+    // Recent verified export clears overdue.
+    st.backupLog.push({ id: 'BACKUP-SRV-bx', kind: 'export', format: 'json',
+      date: '2026-12-10', actor: 'Owner', verified: true, source: 'server' });
+    s = Core.backupSummary(st);
+    eq(s.exportOverdue, false); eq(s.daysSinceExport, 0);
   });
 
   check('search: every module by synonym, every record type by id, role filter', () => {
@@ -2201,9 +2254,21 @@ function main() {
     assert.ok(Core.authorizeSettingsDiff(withDraft, inc, 'manager', 'Manager'));
     inc = JSON.parse(JSON.stringify(withDraft)); inc.savedViews = [];
     assert.ok(Core.authorizeSettingsDiff(withDraft, inc, 'staff', 'Staff One'));
-    // Manager may run festival but not decide drafts; owner may do all.
+    // B4: manager is gated like low roles — festival/COD threshold are
+    // owner-only, no pre-approved drafts, no deleting others' views.
     inc = clone(); inc.festival = { enabled: true, name: 'Diwali' };
-    eq(Core.authorizeSettingsDiff(base, inc, 'manager', 'Manager'), null);
+    assert.ok(Core.authorizeSettingsDiff(base, inc, 'manager', 'Manager'));
+    inc = clone(); inc.codHighValueThreshold = 1;
+    assert.ok(Core.authorizeSettingsDiff(base, inc, 'manager', 'Manager'));
+    inc = clone();
+    inc.copilotDrafts.push({ id: 'DRAFT-M', sourceKey: 'x:2', title: 'T', body: 'B',
+      evidence: [], status: 'approved', createdBy: 'Manager', createdAt: st.today,
+      decidedBy: 'Owner', decidedAt: st.today });
+    assert.ok(Core.authorizeSettingsDiff(base, inc, 'manager', 'Manager'));
+    inc = JSON.parse(JSON.stringify(withDraft)); inc.savedViews = [];
+    assert.ok(Core.authorizeSettingsDiff(withDraft, inc, 'manager', 'Manager'));
+    inc = clone(); inc.festival = { enabled: true, name: 'Diwali' };
+    eq(Core.authorizeSettingsDiff(base, inc, 'owner', 'Owner'), null);
     inc = JSON.parse(JSON.stringify(withDraft));
     inc.copilotDrafts[0].status = 'approved';
     eq(Core.authorizeSettingsDiff(withDraft, inc, 'owner', 'Owner'), null);
@@ -2770,6 +2835,34 @@ function main() {
     assert.ok(Core.integrationRetryDelayMs(8, 'evt-1') <= 3601020, 'capped at 1h');
     eq(Core.integrationRetryDelayMs(9, 'evt-1'), null, 'dead-letter after 8 attempts');
     eq(Core.integrationRetryDelayMs(0, 'evt-1'), null);
+  });
+
+
+  check('B1/B4/B5 core: credit-less approved return invalid; role matrix gates', () => {
+    const st = Core.seedState(products);
+    const v = JSON.parse(JSON.stringify(st));
+    const approved = v.returns.find(r => r.status === 'approved' && r.creditAmount > 0);
+    assert.ok(approved, 'seed has approved return with credit');
+    v.credits = v.credits.filter(c => c.returnId !== approved.id);
+    eq(Core.validateState(v).ok, false, 'approved return without credit record rejected');
+    const v2 = JSON.parse(JSON.stringify(st));
+    const cr = v2.credits.find(c => c.returnId === approved.id);
+    cr.amount -= 1; cr.balance -= 1;
+    eq(Core.validateState(v2).ok, false, 'credit amount mismatch rejected');
+    assert.ok(!Core.rolePermissions('manager').includes('returns.decide'));
+    assert.ok(!Core.rolePermissions('manager').includes('settings.edit'));
+    assert.ok(Core.rolePermissions('manager').includes('marketing.send-approve'));
+    assert.ok(!Core.rolePermissions('marketer').includes('marketing.send-approve'));
+    assert.ok(Core.rolePermissions('warehouse').includes('returns.decide'));
+  });
+
+  check('B9 checkout fingerprint includes delivery details; 409 clears key', () => {
+    const checkout = fs.readFileSync(path.join(__dirname, '..', 'assets', 'js', 'checkout.js'), 'utf8');
+    assert.ok(checkout.includes('cartFingerprint(cart, customer)'));
+    assert.ok(checkout.includes('c.name, c.phone, c.address, c.city, c.pin'));
+    assert.ok(checkout.includes('idempotencyKeyFor(now, payload.customer)'));
+    assert.ok(checkout.includes('error.status === 409'));
+    assert.ok(checkout.includes('clearIdempotencyKey();'));
   });
 
   console.log('\nAll ' + passed + ' checks passed.');

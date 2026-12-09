@@ -1034,6 +1034,16 @@
   function currentName() {
     return (currentUser && currentUser.name) || ui.signedInName || 'Admin';
   }
+  /* Role gates mirroring the server (worker.js authorizeNonOwnerPut):
+     money transitions owner/staff/sales/warehouse (server replays the
+     finance records); approvals owner/manager; settings owner. */
+  function canMoney() {
+    return ['owner', 'staff', 'sales', 'warehouse'].indexOf(currentRole()) !== -1 && !ui.previewRole;
+  }
+  function canApprove() {
+    return ['owner', 'manager'].indexOf(currentRole()) !== -1 && !ui.previewRole;
+  }
+  function isOwnerRole() { return currentRole() === 'owner' && !ui.previewRole; }
   function evidenceBtn(e) {
     return '<button type="button" class="btn btn-ghost btn-sm" data-evidence-module="' +
       esc(e.module) + '" data-evidence-ref="' + esc(e.refId) + '">' + esc(e.label) +
@@ -1213,6 +1223,9 @@
     var f = (state.settings && state.settings.festival) || {};
     var status = null;
     try { status = Core.festivalStatus(state); } catch (e) { status = null; }
+    if (!isOwnerRole()) return '<section class="section card"><h3>Festival mode</h3>' +
+      '<p class="muted small">Festival mode is owner-only. Current state: ' +
+      esc(status && status.enabled ? status.banner : 'off') + '</p></section>';
     return '<section class="section card"><h3>Festival mode</h3>' +
       '<p class="muted small">Internal admin banner with cutoff/capacity state. ' +
       'It is not published to the storefront and does not block orders.</p>' +
@@ -1584,7 +1597,7 @@
     var s, latest = null;
     try { s = Core.dayCloseSummary(state); latest = Core.latestHandover(state); }
     catch (e) { return ''; }
-    var canClose = ['owner', 'manager'].indexOf(opsRole()) !== -1;
+    var canClose = opsRole() === 'owner' && !ui.previewRole;
     var carry = 'Packed not dispatched: ' + s.packedNotDispatched.length +
       ' · unconfirmed COD: ' + s.unconfirmedCod.length +
       ' · NDR pending: ' + s.ndrPending.length +
@@ -1610,7 +1623,7 @@
           '<label>Handover note<textarea name="handoverNote" maxlength="1000" required ' +
           'placeholder="What must the next shift know?"></textarea></label>' +
           '<button type="submit" class="btn btn-primary btn-sm">Close the day</button></form>'
-        : (canClose ? '' : '<p class="muted small">Cash day-close is owner/manager only (money record).</p>')) +
+        : (canClose ? '' : '<p class="muted small">Cash day-close is owner only (money record).</p>')) +
       '</section>';
   }
 
@@ -1622,14 +1635,14 @@
       return [action, labelText, a && !a.allowed ? a.reason : null];
     }
     var acts = [];
-    if (norm(o.paymentMethod) === 'prepaid' && /pending|failed/.test(norm(o.paymentStatus)) &&
+    if (canMoney() && norm(o.paymentMethod) === 'prepaid' && /pending|failed/.test(norm(o.paymentStatus)) &&
         /new|confirmed|packed/.test(s)) acts.push(act('capture_prepaid', 'Mark prepaid received'));
     if (s === 'new') acts.push(act('confirm', 'Confirm order'));
     if (s === 'confirmed') acts.push(act('pack', 'Pack order'));
     if (s === 'packed') acts.push(act('ship', 'Ship order'));
     if (s === 'shipped') acts.push(act('deliver', 'Mark delivered'));
-    if (isCod(o) && s === 'delivered' && !/collected|paid/.test(norm(o.paymentStatus))) acts.push(act('collect_cod', 'Collect COD'));
-    if (/new|confirmed|packed/.test(s)) acts.push(act('cancel', 'Cancel order'));
+    if (canMoney() && isCod(o) && s === 'delivered' && !/collected|paid/.test(norm(o.paymentStatus))) acts.push(act('collect_cod', 'Collect COD'));
+    if (/new|confirmed|packed/.test(s) && (norm(o.paymentStatus) !== 'paid' || canMoney())) acts.push(act('cancel', 'Cancel order'));
     if (s === 'delivered') acts.push(act('create_return', 'Create return'));
     return acts;
   }
@@ -2122,11 +2135,12 @@
           return '<li>' + esc(it.name || (productById(it.productId) || {}).name || it.productId) + ' · size ' + esc(it.size) + ' · qty ' + num(it.qty) + '</li>';
         }).join('') + '</ul>' : '') +
         returnOpsHtml(r) +
-        (pending ? '<div class="actions">' +
+        (pending && (isOwnerRole() || currentRole() === 'warehouse') ? '<div class="actions">' +
           '<button type="button" class="btn btn-primary btn-sm" data-inspect="approve" data-disposition="restock" data-return-id="' + esc(r.id) + '">Approve &amp; restock</button>' +
           '<button type="button" class="btn btn-gold btn-sm" data-inspect="approve" data-disposition="quarantine" data-return-id="' + esc(r.id) + '">Approve, don’t restock (damaged)</button>' +
           '<button type="button" class="btn btn-danger btn-sm" data-inspect="reject" data-disposition="" data-return-id="' + esc(r.id) + '">Reject return</button>' +
           '<span class="muted small">Restock puts the item back on sale; don’t-restock keeps damaged items out of stock. Either way store credit is issued.</span></div>'
+          : pending ? '<p class="muted small mt">Return inspection is warehouse/owner only.</p>'
           : '<p class="muted small mt">Inspection decided — no further action on this return.</p>') +
         '</article>';
     }).join('');
@@ -2156,7 +2170,7 @@
                 o.paymentStatus !== 'paid' && o.paymentStatus !== 'collected' &&
                 num(o.total) - num(o.creditApplied) > 0;
             });
-            var redeem = balance > 0 && eligible.length
+            var redeem = isOwnerRole() && balance > 0 && eligible.length
               ? '<form class="price-edit" data-redeem-form="' + esc(cr.id) + '">' +
                 '<label class="sr-only">Order for credit ' + esc(cr.id) + '</label><select name="orderId">' +
                 eligible.map(function (o) {
@@ -2272,10 +2286,11 @@
         (profile.sizesBought.length ? '<h3>Sizes bought</h3><p class="small">' +
           profile.sizesBought.map(function (s) { return esc(s.label) + ' × ' + s.qty; }).join(' · ') + '</p>' : '') +
         '<div class="actions">' +
+        (['owner', 'manager', 'staff', 'sales', 'support'].indexOf(currentRole()) === -1 ? '' :
         (profile.consent.marketing
           ? '<button type="button" class="btn btn-sm btn-danger" data-consent-optout="' + esc(cust.id) + '">Record opt-out</button>'
           : '<button type="button" class="btn btn-sm btn-primary" data-consent-give="' + esc(cust.id) + '">Record marketing consent only</button>') +
-        (profile.consent.whatsapp ? '' : '<button type="button" class="btn btn-sm btn-ghost" data-consent-whatsapp="' + esc(cust.id) + '">Record WhatsApp consent only</button>') +
+        (profile.consent.whatsapp ? '' : '<button type="button" class="btn btn-sm btn-ghost" data-consent-whatsapp="' + esc(cust.id) + '">Record WhatsApp consent only</button>')) +
         '<button type="button" class="btn btn-sm btn-ghost" data-go-module="orders">Create order</button></div>' +
         '<form id="add-note" class="inline-form mt"><label class="sr-only" for="note-text">Add a note</label>' +
         '<input id="note-text" placeholder="Add a dated note about this customer…" required>' +
@@ -2618,15 +2633,16 @@
     }
     if (post.status === 'idea') acts.push(btn('draft', 'Start draft'));
     if (post.status === 'draft') acts.push(btn('in-review', 'Send for review'));
-    if (post.status === 'in-review') { acts.push(btn('approved', 'Approve')); acts.push(btn('draft', 'Back to draft', 'btn-ghost')); }
-    if (post.status === 'approved') acts.push(btn('scheduled', 'Schedule'));
+    if (post.status === 'in-review') { if (canApprove()) acts.push(btn('approved', 'Approve')); acts.push(btn('draft', 'Back to draft', 'btn-ghost')); }
+    if (post.status === 'approved' && canApprove()) acts.push(btn('scheduled', 'Schedule'));
     if (post.status === 'scheduled') {
-      acts.push('<button type="button" class="btn btn-sm btn-gold" data-post-manual="' + esc(post.id) +
+      if (canApprove()) acts.push('<button type="button" class="btn btn-sm btn-gold" data-post-manual="' + esc(post.id) +
         '">Mark as published manually</button>');
-      acts.push(btn('approved', 'Unschedule', 'btn-ghost'));
+      if (canApprove()) acts.push(btn('approved', 'Unschedule', 'btn-ghost'));
     }
     if (post.status === 'archived') acts.push(btn('draft', 'Restore to draft', 'btn-ghost'));
-    else acts.push(btn('archived', 'Archive', 'btn-ghost'));
+    else if (['approved', 'scheduled', 'published'].indexOf(post.status) === -1 || canApprove())
+      acts.push(btn('archived', 'Archive', 'btn-ghost'));
     return acts.length ? '<div class="actions">' + acts.join('') + '</div>' : '';
   }
   function viewSocials() {
@@ -2713,9 +2729,11 @@
         badge(a.channel === 'internal' ? 'Internal' : 'WhatsApp — not connected', a.channel === 'internal' ? 'ok' : 'warn') +
         '<div class="muted small">Trigger: ' + esc(a.trigger) + '</div></div>' +
         '<span class="actions flush">' +
-        '<button type="button" class="btn btn-sm ' + (a.status === 'on' ? 'btn-ghost' : 'btn-primary') +
-        '" data-auto-toggle="' + esc(a.id) + '">' + (a.status === 'on' ? 'Switch off' : 'Switch on') + '</button>' +
-        '<button type="button" class="btn btn-sm btn-gold" data-auto-run="' + esc(a.id) + '">Run check now</button></span></div>' +
+        (a.status === 'on' || canApprove()
+          ? '<button type="button" class="btn btn-sm ' + (a.status === 'on' ? 'btn-ghost' : 'btn-primary') +
+            '" data-auto-toggle="' + esc(a.id) + '">' + (a.status === 'on' ? 'Switch off' : 'Switch on') + '</button>'
+          : '<span class="muted small">Switching on is owner/manager only.</span>') +
+        (canApprove() ? '<button type="button" class="btn btn-sm btn-gold" data-auto-run="' + esc(a.id) + '">Run check now</button>' : '') + '</span></div>' +
         '<details><summary class="small">How this rule works</summary><p class="small">' + esc(a.description) + '</p>' +
         '<p class="muted small">' + esc(a.conditionSummary) +
         '<br>Provider: ' + esc(a.provider) +
@@ -2734,9 +2752,11 @@
       '<p class="muted small">' + (summary.messagingPaused
         ? 'Customer messaging is paused. Queued items were cancelled; internal alerts keep running.'
         : 'One control stops every customer-facing automation and cancels queued items. Internal alerts keep running.') +
-      '</p></div><button type="button" class="btn ' + (summary.messagingPaused ? 'btn-primary' : 'btn-danger') +
-      '" id="messaging-pause">' + (summary.messagingPaused ? 'Resume customer messaging' : 'Pause all customer messaging') +
-      '</button></div></section>' +
+      '</p></div>' + (!summary.messagingPaused || canApprove()
+        ? '<button type="button" class="btn ' + (summary.messagingPaused ? 'btn-primary' : 'btn-danger') +
+          '" id="messaging-pause">' + (summary.messagingPaused ? 'Resume customer messaging' : 'Pause all customer messaging') +
+          '</button>'
+        : '<span class="muted small">Resuming is owner/manager only.</span>') + '</div></section>' +
       '<div class="grid grid-cards">' +
       statCard('Automations on', summary.on + ' of ' + summary.total, summary.off + ' switched off') +
       statCard('Paused by pause-all', summary.paused, summary.messagingPaused ? 'Messaging is paused' : 'Messaging is not paused') +
@@ -2878,16 +2898,17 @@
           '" data-campaign-to="' + to + '" data-campaign-id="' + esc(c.id) + '">' + esc(text) + '</button>';
       }
       if (c.status === 'draft') acts.push(btn('in-review', 'Send for review'));
-      if (c.status === 'in-review') { acts.push(btn('approved', 'Approve')); acts.push(btn('draft', 'Back to draft', 'btn-ghost')); }
-      if (c.status === 'approved') acts.push(btn('scheduled', 'Schedule for tomorrow'));
-      if (c.status === 'scheduled') {
+      if (c.status === 'in-review') { if (canApprove()) acts.push(btn('approved', 'Approve')); acts.push(btn('draft', 'Back to draft', 'btn-ghost')); }
+      if (c.status === 'approved' && canApprove()) acts.push(btn('scheduled', 'Schedule for tomorrow'));
+      if (c.status === 'scheduled' && canApprove()) {
       if (state.messagingPaused) {
         acts.push('<span class="action-with-reason"><button type="button" class="btn btn-sm btn-gold" disabled ' +
           'title="Customer messaging is paused">Log would-send list</button>' +
           '<span class="muted small">Customer messaging is paused — resume it in Automations first.</span></span>');
       } else acts.push(btn('logged', 'Log would-send list', 'btn-gold'));
     }
-      if (['draft', 'in-review', 'approved', 'scheduled'].indexOf(c.status) !== -1) {
+      if (['draft', 'in-review'].indexOf(c.status) !== -1 ||
+          (['approved', 'scheduled'].indexOf(c.status) !== -1 && canApprove())) {
         acts.push(btn('cancelled', 'Cancel', 'btn-ghost'));
       }
       return acts.length ? '<div class="actions">' + acts.join('') + '</div>' : '';
@@ -3230,15 +3251,16 @@
   function viewSettings() {
     var s = state.settings || {};
     return pageHead('Settings', 'Store details and policy.') +
-      '<div class="note mb">Internal only — does not publish to storefront. Exchange window feeds Returns.</div>' +
-      '<form id="settings-form" class="card"><div class="form-grid">' +
+      '<div class="note mb">Internal only — does not publish to storefront. Exchange window feeds Returns.' +
+      (isOwnerRole() ? '' : ' Store settings are owner-only; your saved views and notification reads stay yours.') + '</div>' +
+      (isOwnerRole() ? '<form id="settings-form" class="card"><div class="form-grid">' +
       '<div><label for="set-whatsapp">WhatsApp / phone</label><input id="set-whatsapp" type="tel" value="' + esc(s.whatsapp || s.phone || '') + '"></div>' +
       '<div><label for="set-address">Store address</label><input id="set-address" type="text" value="' + esc(s.address || '') + '"></div>' +
       '<div><label for="set-hours">Store hours</label><input id="set-hours" type="text" value="' + esc(s.hours || '') + '"></div>' +
       '<div><label for="set-exchange">Exchange window (days)</label><input id="set-exchange" type="number" min="1" max="365" step="1" required value="' + esc(s.exchangeDays != null ? s.exchangeDays : 7) + '"></div>' +
       '<div><label for="set-email">Support email</label><input id="set-email" type="email" value="' + esc(s.email || '') + '" placeholder="Not set">' +
       '<p class="muted small">Add the verified support email once confirmed.</p></div>' +
-      '</div><div class="actions"><button type="submit" class="btn btn-primary">Save settings</button></div></form>' +
+      '</div><div class="actions"><button type="submit" class="btn btn-primary">Save settings</button></div></form>' : '') +
       festivalSettingsHtml() +
       '<section class="section card"><h3>Policies summary</h3><ul class="timeline">' +
       '<li><strong>Exchange:</strong> ' + esc(s.exchangeDays != null ? s.exchangeDays : 7) + '-day exchange window from delivery.</li>' +
@@ -3293,7 +3315,7 @@
       acts.push(btn('initiate_rto', 'Start return to origin (RTO)'));
     }
     if (sh.status === 'rto-initiated') acts.push(btn('receive_rto', 'Receive RTO back into stock', true));
-    if (isCod(o) && o.status === 'delivered' && o.paymentStatus !== 'collected') {
+    if (canMoney() && isCod(o) && o.status === 'delivered' && o.paymentStatus !== 'collected') {
       var ca = avail.collect_cod;
       if (ca && !ca.allowed) {
         acts.push('<span class="action-with-reason"><button type="button" class="btn btn-sm btn-primary" disabled title="' +
@@ -3365,10 +3387,12 @@
           '" data-site-page-to="' + to + '" data-site-page-id="' + esc(p.id) + '">' + esc(text) + '</button>';
       }
       if (p.status === 'draft') acts.push(btn('in-review', 'Send for review', true));
-      if (p.status === 'in-review') { acts.push(btn('approved', 'Approve', true)); acts.push(btn('draft', 'Back to draft')); }
-      if (p.status === 'approved') acts.push(btn('published-demo', 'Mark published (demo)', true));
-      if (p.status === 'published-demo') acts.push(btn('draft', 'Back to draft'));
-      if (p.status !== 'archived') acts.push(btn('archived', 'Archive'));
+      if (p.status === 'in-review') { if (p.kind === 'policy' ? isOwnerRole() : canApprove()) acts.push(btn('approved', 'Approve', true)); acts.push(btn('draft', 'Back to draft')); }
+      if (p.status === 'approved' && (p.kind === 'policy' ? isOwnerRole() : canApprove())) acts.push(btn('published-demo', 'Mark published (demo)', true));
+      if (p.status === 'published-demo' && canApprove()) acts.push(btn('draft', 'Back to draft'));
+      if (p.status !== 'archived' &&
+          (['approved', 'published-demo'].indexOf(p.status) === -1 || canApprove()))
+        acts.push(btn('archived', 'Archive'));
       else acts.push(btn('draft', 'Restore to draft'));
       return '<div class="actions">' + acts.join('') + '</div>';
     };
@@ -3378,7 +3402,7 @@
         return '<button type="button" class="btn btn-sm ' + (primary ? 'btn-primary' : 'btn-ghost') +
           '" data-site-banner-to="' + to + '" data-site-banner-id="' + esc(b.id) + '">' + esc(text) + '</button>';
       }
-      if (b.status === 'draft' || b.status === 'paused') acts.push(btn('active', 'Mark active (demo)', true));
+      if ((b.status === 'draft' || b.status === 'paused') && canApprove()) acts.push(btn('active', 'Mark active (demo)', true));
       if (b.status === 'active') acts.push(btn('paused', 'Pause'));
       if (b.status !== 'archived') acts.push(btn('archived', 'Archive'));
       else acts.push(btn('draft', 'Restore to draft'));
@@ -3483,7 +3507,7 @@
             '<button type="submit" class="btn btn-sm btn-primary">Receive into stock</button></form>';
         }).join('');
       }
-      var payForm = payable > 0 && po.status !== 'draft' && po.status !== 'cancelled'
+      var payForm = isOwnerRole() && payable > 0 && po.status !== 'draft' && po.status !== 'cancelled'
         ? '<form class="inline-form" data-po-pay="' + esc(po.id) + '">' +
           '<label>Record vendor payment (₹) <input name="amount" type="number" min="1" max="' + payable +
           '" step="1" required></label>' +
@@ -3709,8 +3733,10 @@
       '<div class="note mb">Data lives on the server + this device. Offsite backups not connected — save exports safely.</div>' +
       '<div class="grid grid-cards">' +
       statCard('Last export', summary.lastExport ? fmtDate(summary.lastExport.date) : 'None recorded',
-        summary.exportOverdue ? 'Export overdue — generate a file below' : 'Within the last 30 days') +
-      statCard('Exports generated', summary.exports, 'Files generated from this workspace') +
+        (summary.lastExport && !summary.lastExportVerified ? 'Unverified (client-recorded) · ' : '') +
+        (summary.exportOverdue ? 'Export overdue — generate a file below' : 'Within the last 30 days')) +
+      statCard('Exports generated', summary.exports,
+        summary.verifiedExports + ' server-verified · ' + summary.unverifiedEntries + ' unverified log entries') +
       statCard('Restores completed', summary.restores, summary.lastRestore ? 'Last ' + fmtDate(summary.lastRestore.date) : 'Restore not tested yet') +
       statCard('Records in workspace', arr(state.orders).length + ' orders',
         arr(state.customers).length + ' customers · ' + arr(state.products).length + ' products') +
@@ -3760,10 +3786,13 @@
         : '<section class="card mb"><h3>Sample data</h3>' +
           '<p class="muted small">No sample records in this workspace.</p></section>') +
       '<section class="section"><h3>Export and restore log</h3>' +
+      '<p class="muted small">Verified entries are written by the server (snapshot, server export, scheduled backup). ' +
+      'Unverified entries are legacy client-recorded entries; the server no longer stores client-recorded entries.</p>' +
       (arr(state.backupLog).length
-        ? simpleTable(['When', 'Kind', 'Format', 'Actor'], arr(state.backupLog).slice().reverse().map(function (b) {
+        ? simpleTable(['When', 'Kind', 'Format', 'Actor', 'Source'], arr(state.backupLog).slice().reverse().map(function (b) {
             return '<tr><td>' + fmtDate(b.date) + demoBadge(b) + '</td><td>' + esc(label(b.kind)) + '</td><td>' +
-              esc(label(b.format)) + '</td><td>' + esc(b.actor || '—') + '</td></tr>';
+              esc(label(b.format)) + '</td><td>' + esc(b.actor || '—') + '</td><td>' +
+              (b.verified === true ? 'Verified (server)' : 'Unverified (client-recorded)') + '</td></tr>';
           }))
         : emptyBox('No export or restore recorded yet in this workspace.')) + '</section>';
   }
@@ -4474,7 +4503,7 @@
         var post = arr(state.contentPosts).filter(function (p) {
           return p.id === btn.getAttribute('data-post-id');
         })[0];
-        var opts = {};
+        var opts = { approvedBy: currentName() };
         if (to === 'scheduled' && post && !post.scheduledDate) {
           var d = new Date(state.today + 'T00:00:00Z');
           d.setUTCDate(d.getUTCDate() + 1);
@@ -4581,7 +4610,7 @@
     all('[data-campaign-to]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var to = btn.getAttribute('data-campaign-to');
-        var opts = {};
+        var opts = { approvedBy: currentName() };
         if (to === 'scheduled') {
           var d = new Date(state.today + 'T00:00:00Z');
           d.setUTCDate(d.getUTCDate() + 1);
